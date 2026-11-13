@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import { sessionAllowed } from "./epoch.js";
+
 export type TokenSet = {
   access_token: string;
   refresh_token?: string;
@@ -12,6 +14,8 @@ export type TokenSet = {
 
 export type Session = {
   tokens: TokenSet;
+  /** Issuer-wide logout generation; older profile copies stay invalid after a new login. */
+  auth_generation?: string;
   tenant_id?: string;
   tenant_name?: string;
   subject?: string;
@@ -37,7 +41,7 @@ export class SessionStore {
   readonly path: string;
 
   constructor(
-    stateHome: string,
+    readonly stateHome: string,
     readonly profileId?: string,
   ) {
     this.path = profileId
@@ -59,7 +63,7 @@ export class SessionStore {
       if (this.profileId && session.profile_id && session.profile_id !== this.profileId) {
         throw new Error(`session belongs to profile ${session.profile_id}, not ${this.profileId}; login again for this server`);
       }
-      return session;
+      return await sessionAllowed(this.stateHome, session) ? session : null;
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw err;
@@ -70,6 +74,7 @@ export class SessionStore {
     if (this.profileId && session.profile_id && session.profile_id !== this.profileId) {
       throw new Error(`refusing to save ${session.profile_id} session under ${this.profileId}`);
     }
+    if (!await sessionAllowed(this.stateHome, session)) throw new Error("Authentication session was revoked; sign in again.");
     if (this.profileId) session.profile_id = this.profileId;
     await this.ensureHome(dirname(this.path));
     // Unique per write: parallel tool calls save the same file.

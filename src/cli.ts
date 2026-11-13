@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { ReauthRequiredError } from "./auth/oidc.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { parseBridgeClient } from "./config.js";
 import { runInstallerSetup } from "./lib/installerSetup.js";
@@ -19,6 +20,20 @@ async function main(): Promise<void> {
     process.exit(code);
   }
 
+  if (argv.includes("--refresh-session")) {
+    try {
+      const client = parseBridgeClient();
+      if (client.id !== "opencode") throw new Error("Internal session refresh is only available for OpenCode");
+      const runtime = await createRuntime(client);
+      await runtime.auth.accessToken();
+      process.stdout.write(JSON.stringify({ status: "ready" }) + "\n");
+    } catch (error) {
+      const required = error instanceof ReauthRequiredError;
+      process.stdout.write(JSON.stringify({ status: required ? "reauth_required" : "temporarily_unavailable" }) + "\n");
+      process.exitCode = required ? 2 : 3;
+    }
+    return;
+  }
   const runtime = await createRuntime(parseBridgeClient());
   const server = createMcpServer(runtime);
 

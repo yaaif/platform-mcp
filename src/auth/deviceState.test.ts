@@ -128,7 +128,7 @@ test("startup resumes a persisted attempt and recovers an abandoned filesystem l
   const f = await fixture(); const first = f.client();
   try {
     await first.deviceLogin(); first.stopDevicePolling();
-    const lock = `${f.store.path}.lock`; await mkdir(lock);
+    const lock = join(f.store.stateHome, "auth-state.lock"); await mkdir(lock);
     const old = new Date(Date.now() - 60_000); await utimes(lock, old, old);
     f.calls.approved = true;
     const second = f.client(); await second.resumeDeviceLogin();

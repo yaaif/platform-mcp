@@ -11,6 +11,7 @@ export type DeviceState = {
   authority: string;
   client_id: string;
   profile_id?: string;
+  auth_generation?: string;
   tenant_id?: string;
   verification_uri: string;
   user_code: string;
@@ -29,14 +30,14 @@ export class DeviceLoginError extends Error {
   }
 }
 
-/** One lock covers device starts, token consumption, refresh, and logout for a profile. */
+/** One user-wide lock serializes profile migration, login, refresh, and issuer logout. */
 export async function withAuthLock<T>(store: SessionStore, run: (assertOwned: () => void) => Promise<T>): Promise<T> {
-  await mkdir(dirname(store.path), { recursive: true, mode: 0o700 });
+  await mkdir(store.stateHome, { recursive: true, mode: 0o700 });
   let compromised = false;
   let release: (() => Promise<void>) | undefined;
   for (let attempt = 0; !release; attempt++) {
     try {
-      release = await lockfile.lock(store.path, {
+      release = await lockfile.lock(join(store.stateHome, "auth-state"), {
         realpath: false, stale: 30_000, update: 5_000, retries: 0,
         onCompromised: () => { compromised = true; },
       });

@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { withAuthLock } from "./auth/deviceState.js";
 import { AuthClient } from "./auth/oidc.js";
 import { SessionStore } from "./auth/store.js";
 import { ApiClient } from "./client/http.js";
@@ -38,7 +39,7 @@ export async function createRuntime(client: ClientDescriptor, profileId?: string
   cfg.activeProfileId = cfg.activeProfileId || inferProfileId(cfg);
   const store = SessionStore.forProfile(cfg.stateHome, cfg.activeProfileId);
   await store.ensureHome(cfg.stateHome);
-  if (!profileId) await store.migrateLegacySession(cfg.stateHome);
+  if (!profileId) await withAuthLock(store, () => store.migrateLegacySession(cfg.stateHome));
   if (cfg.platformLocked) {
     const from = await adoptIssuerSession(cfg.stateHome, store, cfg.activeProfileId, cfg.oidcAuthority).catch(() => null);
     if (from) console.error(`yaaif: using the ${from} sign-in for ${cfg.activeProfileId} (same issuer)`);

@@ -5,6 +5,7 @@ import open from "open";
 import { yaaifFetch } from "../client/tls.js";
 import type { Config } from "../config.js";
 import { renderLoginCallbackPage } from "./callbackPage.js";
+import { beginLogin, readEpoch, revokeLogin } from "./epoch.js";
 import { SessionStore, type Session, type TokenSet } from "./store.js";
 import { DeviceLoginError, DeviceStateStore, finishDeviceState, withAuthLock, type DeviceState } from "./deviceState.js";
 export { DeviceLoginError } from "./deviceState.js";
@@ -137,6 +138,7 @@ type DeviceTarget = {
   profileId?: string;
   tenantId?: string;
   store: SessionStore;
+  authGeneration?: string;
 };
 
 export class DeviceLoginCancelledError extends Error {
@@ -202,6 +204,8 @@ export class AuthClient {
 
   async login(): Promise<{ session: Session; auth_url: string }> {
     if (!browserLoginAvailable(this.cfg)) throw new BrowserLoginUnavailableError(this.cfg.client.label);
+    const target = this.deviceTarget();
+    target.authGeneration = await withAuthLock(target.store, (guard) => beginLogin(target.store.stateHome, target.authority, guard));
     await this.store.ensureHome(this.cfg.stateHome);
     const verifier = b64url(randomBytes(32));
     const challenge = b64url(createHash("sha256").update(verifier).digest());
@@ -316,7 +320,7 @@ export class AuthClient {
       throw new Error(`token exchange failed (${tokenRes.status}): ${JSON.stringify(raw)}`);
     }
 
-    const session = await this.persistTokens(raw);
+    const session = await withAuthLock(target.store, (guard) => this.persistTokens(raw, target, guard));
     return { session, auth_url: authUrlStr };
   }
 
@@ -396,6 +400,10 @@ export class AuthClient {
         }
         if (session) { assertOwned(); return { session, state }; }
       }
+      const epoch = await readEpoch(target.store.stateHome, target.authority);
+      if (state?.status === "pending" && epoch && (epoch.logged_out || epoch.generation !== state.auth_generation)) {
+        state = finishDeviceState(state, "cancelled"); await stateStore.save(state, assertOwned);
+      }
       if (state?.status === "pending" && state.expires_at <= Date.now()) {
         state = finishDeviceState(state, "expired_token");
         assertOwned(); await stateStore.save(state, assertOwned);
@@ -403,6 +411,7 @@ export class AuthClient {
       // restart applies only to terminal outcomes; it never replaces a live code.
       if (state?.status === "error" && !opts.restart) throw this.deviceError(state);
       if (state?.status !== "pending") {
+        target.authGeneration = await beginLogin(target.store.stateHome, target.authority, assertOwned);
         const verifier = b64url(randomBytes(32));
         const response = await yaaifFetch(`${target.authority}/protocol/openid-connect/auth/device`, {
           method: "POST", timeoutMs: 10_000, signal: AbortSignal.timeout(10_000), retryStaleSocket: false,
@@ -418,7 +427,7 @@ export class AuthClient {
         }
         const interval = Math.max(typeof raw.interval === "number" && raw.interval > 0 ? raw.interval : 5, this.minPollSec) * 1000;
         state = { version: 1, attempt_id: randomUUID(), status: "pending", authority: target.authority,
-          client_id: target.clientId, profile_id: target.profileId, tenant_id: target.tenantId,
+          client_id: target.clientId, profile_id: target.profileId, auth_generation: target.authGeneration, tenant_id: target.tenantId,
           device_code: String(raw.device_code), verifier, user_code: String(raw.user_code),
           verification_uri: browserFacingVerificationUri(String(raw.verification_uri_complete ?? raw.verification_uri ?? ""), target.authority, String(raw.user_code)),
           expires_at: Date.now() + Number(raw.expires_in) * 1000, interval_ms: interval, next_poll_at: Date.now() + interval };
@@ -487,6 +496,10 @@ export class AuthClient {
     return withAuthLock(target.store, async (assertOwned) => {
       let state = await stateStore.load();
       if (!state || state.status !== "pending" || generation !== this.deviceGeneration) return null;
+      const epoch = await readEpoch(target.store.stateHome, target.authority);
+      if (epoch && (epoch.logged_out || epoch.generation !== state.auth_generation)) {
+        state = finishDeviceState(state, "cancelled"); await stateStore.save(state, assertOwned); return state;
+      }
       if ((await target.store.load())?.tokens.access_token) {
         state = finishDeviceState(state); assertOwned(); await stateStore.save(state, assertOwned); return state;
       }
@@ -521,7 +534,7 @@ export class AuthClient {
         let raw: Record<string, unknown> = {};
         try { raw = await response.json() as Record<string, unknown>; } catch { /* terminal malformed response */ }
         if (response.ok && typeof raw.access_token === "string" && raw.access_token) {
-          await this.persistTokens(raw, { ...target, tenantId: state.tenant_id }, () => {
+          await this.persistTokens(raw, { ...target, tenantId: state.tenant_id, authGeneration: state.auth_generation }, () => {
             assertOwned(); this.deviceTarget();
             if (generation !== this.deviceGeneration) throw new DeviceLoginCancelledError();
           });
@@ -544,6 +557,7 @@ export class AuthClient {
     const claims = tokens.id_token ? parseIdToken(tokens.id_token) : {};
     const session: Session = {
       tokens,
+      auth_generation: target.authGeneration,
       subject: claims.subject,
       email: claims.email,
       name: claims.name,
@@ -568,8 +582,10 @@ export class AuthClient {
     const target = this.deviceTarget();
     await withAuthLock(target.store, async (assertOwned) => {
       const states = new DeviceStateStore(target.store, target.authority, target.clientId);
-      const pending = await states.load();
       assertOwned();
+      await revokeLogin(target.store.stateHome, target.authority, assertOwned);
+      // The epoch invalidates pending attempts even when their file is unreadable.
+      const pending = await states.load().catch(() => null);
       if (pending) await states.save(finishDeviceState(pending, "cancelled"));
       await target.store.clear();
     });
