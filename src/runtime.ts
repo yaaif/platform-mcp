@@ -45,6 +45,10 @@ export async function createRuntime(client: ClientDescriptor, profileId?: string
   }
   installTlsDispatcher(cfg);
   const auth = new AuthClient(cfg, store);
+  await auth.resumeDeviceLogin().catch(() => {
+    // Keep diagnostic/auth tools available when private state needs repair.
+    console.error("Cannot resume device sign-in; check authentication state storage permissions and contents.");
+  });
   return {
     cfg,
     store,

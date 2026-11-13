@@ -66,7 +66,7 @@ export class SessionStore {
     }
   }
 
-  async save(session: Session): Promise<void> {
+  async save(session: Session, assertOwned: () => void = () => {}): Promise<void> {
     if (this.profileId && session.profile_id && session.profile_id !== this.profileId) {
       throw new Error(`refusing to save ${session.profile_id} session under ${this.profileId}`);
     }
@@ -75,7 +75,8 @@ export class SessionStore {
     // Unique per write: parallel tool calls save the same file.
     const tmp = `${this.path}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(tmp, JSON.stringify(session, null, 2), { mode: 0o600 });
-    await rename(tmp, this.path);
+    try { assertOwned(); await rename(tmp, this.path); }
+    finally { await rm(tmp, { force: true }); }
   }
 
   async clear(): Promise<void> {
