@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { sessionAllowed } from "./epoch.js";
 function profileDirectory(profileId) {
     const normalized = profileId.trim().toLowerCase();
     if (!normalized)
@@ -8,9 +9,11 @@ function profileDirectory(profileId) {
     return normalized.replace(/[^a-z0-9._-]/g, "_");
 }
 export class SessionStore {
+    stateHome;
     profileId;
     path;
     constructor(stateHome, profileId) {
+        this.stateHome = stateHome;
         this.profileId = profileId;
         this.path = profileId
             ? join(stateHome, "profile-sessions", profileDirectory(profileId), "session.json")
@@ -28,7 +31,7 @@ export class SessionStore {
             if (this.profileId && session.profile_id && session.profile_id !== this.profileId) {
                 throw new Error(`session belongs to profile ${session.profile_id}, not ${this.profileId}; login again for this server`);
             }
-            return session;
+            return await sessionAllowed(this.stateHome, session) ? session : null;
         }
         catch (err) {
             if (err.code === "ENOENT")
@@ -36,17 +39,25 @@ export class SessionStore {
             throw err;
         }
     }
-    async save(session) {
+    async save(session, assertOwned = () => { }) {
         if (this.profileId && session.profile_id && session.profile_id !== this.profileId) {
             throw new Error(`refusing to save ${session.profile_id} session under ${this.profileId}`);
         }
+        if (!await sessionAllowed(this.stateHome, session))
+            throw new Error("Authentication session was revoked; sign in again.");
         if (this.profileId)
             session.profile_id = this.profileId;
         await this.ensureHome(dirname(this.path));
         // Unique per write: parallel tool calls save the same file.
         const tmp = `${this.path}.${process.pid}.${randomUUID()}.tmp`;
         await writeFile(tmp, JSON.stringify(session, null, 2), { mode: 0o600 });
-        await rename(tmp, this.path);
+        try {
+            assertOwned();
+            await rename(tmp, this.path);
+        }
+        finally {
+            await rm(tmp, { force: true });
+        }
     }
     async clear() {
         try {

@@ -32,6 +32,15 @@ export type ValidationResult = {
     }>;
 };
 export type SecurityScan = {
+    scope?: "workspace" | "skills";
+    skill_paths?: string[];
+    phase?: string;
+    completed_targets?: number;
+    total_targets?: number;
+    evidence_at?: string;
+    reused_from?: string;
+    started_at?: string;
+    finished_at?: string;
     id?: string;
     ref?: string;
     status?: string;

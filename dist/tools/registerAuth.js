@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { browserLoginAvailable, IssuerMismatchError, ReauthRequiredError } from "../auth/oidc.js";
+import { browserLoginAvailable, AuthTemporarilyUnavailableError, DeviceLoginError, IssuerMismatchError, ReauthRequiredError } from "../auth/oidc.js";
 import { SessionStore } from "../auth/store.js";
 import { getTlsResolveInfo, installTlsDispatcher, yaaifFetch } from "../client/tls.js";
 import { exportProfileEnv } from "../lib/profileExport.js";
@@ -107,7 +107,15 @@ async function autoSelectTenant(ctx) {
 }
 // OpenCode runs on a server: browser sign-in cannot finish there, so the
 // model is told to run the device login (it shows the user a URL and code).
-function deviceLoginRequired(ctx, oidc) {
+async function deviceLoginRequired(ctx, oidc) {
+    const login = await ctx.auth.deviceLoginStatus();
+    if (login)
+        return ok(login.status === "pending"
+            ? "Sign-in approval is pending. Keep the existing code and check yaaif_whoami after approval."
+            : "Sign-in ended. Ask the user to retry before calling yaaif_login_device with restart=true.", {
+            ready: false, reauth_required: false, device_login: login,
+            profile_id: ctx.cfg.activeProfileId || inferProfileId(ctx.cfg), oidc,
+        });
     return ok("Session not ready — call yaaif_login_device and show the user the verification URL and code.", {
         ready: false,
         reauth_required: true,
@@ -117,6 +125,14 @@ function deviceLoginRequired(ctx, oidc) {
     });
 }
 function errPayload(e) {
+    if (e instanceof AuthTemporarilyUnavailableError || e?.code === "ELOCKED")
+        return fail("Authentication is temporarily unavailable; retry without starting a new sign-in.", {
+            code: "auth_temporarily_unavailable", retryable: true, reauth_required: false,
+        });
+    if (e instanceof DeviceLoginError)
+        return fail(e.message, {
+            code: e.code, attempt_id: e.attempt_id, restart_required: true, reauth_required: false,
+        });
     if (e instanceof ReauthRequiredError) {
         return fail(e.message, { code: e.code, reauth_required: true });
     }
@@ -351,29 +367,32 @@ export function registerAuthTools(server, ctx) {
         }
     });
     server.registerTool("yaaif_login_device", {
-        description: "Headless/CI device-code login (Keycloak device grant + PKCE S256). Returns verification_uri and user_code immediately (status=pending) by default so the agent can show them before MCP tool timeouts; background-polls until authorized. Pass wait=true to block until complete. Requires oauth2.device.authorization.grant.enabled on the active OIDC client.",
+        description: "Headless/CI device-code login (Keycloak device grant + PKCE S256). Returns verification_uri and user_code immediately (status=pending) by default so the agent can show them before MCP tool timeouts; background-polls until authorized. Pass wait=true to block until complete. Reuses a valid session or pending code across calls/restarts. After approval call yaaif_whoami. Use restart=true only after the user requests a retry of a failed/expired attempt. Requires oauth2.device.authorization.grant.enabled on the active OIDC client.",
         inputSchema: {
             timeout_ms: z.number().optional(),
             wait: z.boolean().optional(),
+            restart: z.boolean().optional(),
         },
-    }, async ({ timeout_ms, wait }) => {
+    }, async ({ timeout_ms, wait, restart }) => {
         try {
-            const result = await ctx.auth.deviceLogin({ timeout_ms, wait });
+            const result = await ctx.auth.deviceLogin({ timeout_ms, wait, restart });
             if (result.status === "pending") {
                 void ctx.telemetry.increment("login_device_pending");
                 const verification_uri = result.verification_uri;
                 const user_code = result.user_code;
                 return ok([
-                    wait ? "Still waiting for the user to approve this code." : "Device login started.",
+                    "Sign-in approval is pending; keep this code.",
                     `Open this URL: ${verification_uri}`,
                     `Enter this code: ${user_code}`,
                     result.expires_at ? `The code stays valid until ${result.expires_at}; approval any time before then completes the sign-in.` : "",
-                    "After the user authorizes, call yaaif_whoami (or yaaif_login_device again, which returns this same code until it completes or expires).",
+                    "After the user authorizes, call yaaif_whoami. Pending means wait; do not request replacement codes. Restart an expired/failed attempt only when the user asks to retry.",
                 ].filter(Boolean).join("\n"), {
                     status: "pending",
                     verification_uri,
                     user_code,
                     expires_at: result.expires_at,
+                    attempt_id: result.attempt_id,
+                    retry_after_ms: result.retry_after_ms,
                 });
             }
             const session = result.session;
@@ -387,6 +406,7 @@ export function registerAuthTools(server, ctx) {
             void ctx.telemetry.increment("login_device_ok");
             return ok("Device login complete.", {
                 status: "complete",
+                attempt_id: result.attempt_id,
                 email: session.email,
                 tenant_id: (await ctx.auth.session())?.tenant_id || session.tenant_id,
                 tenant_name: (await ctx.auth.session())?.tenant_name,
@@ -398,7 +418,7 @@ export function registerAuthTools(server, ctx) {
         }
         catch (e) {
             void ctx.telemetry.increment("login_device_fail");
-            return fail(String(e));
+            return errPayload(e);
         }
     });
     server.registerTool("yaaif_logout", {
@@ -414,7 +434,10 @@ export function registerAuthTools(server, ctx) {
     }, async () => {
         const sess = await ctx.auth.session();
         if (!sess?.tokens.access_token) {
-            return ok("Not authenticated.", {
+            const login = await ctx.auth.deviceLoginStatus();
+            return ok(login?.status === "pending" ? "Sign-in approval is pending; keep the existing code."
+                : login ? "Sign-in ended; ask the user to retry before requesting a new code." : "Not authenticated.", {
+                ...(login ? { device_login: login, reauth_required: false } : {}),
                 authenticated: false,
                 profile_id: ctx.cfg.activeProfileId || inferProfileId(ctx.cfg),
                 oidc_authority: ctx.cfg.oidcAuthority,
@@ -423,9 +446,11 @@ export function registerAuthTools(server, ctx) {
         }
         try {
             ctx.auth.assertIssuerMatch(sess);
+            Object.assign(sess, (await ctx.auth.accessToken()).session);
         }
         catch (e) {
-            return errPayload(e);
+            return e instanceof ReauthRequiredError || e instanceof IssuerMismatchError ? errPayload(e)
+                : fail("Session validation temporarily failed; retry without starting another sign-in.", { code: "auth_temporarily_unavailable", retryable: true, reauth_required: false });
         }
         let me;
         let tenantsNorm;
@@ -599,6 +624,8 @@ export function registerAuthTools(server, ctx) {
             let logged_in = false;
             let auth_url;
             if (!sess?.tokens.access_token) {
+                if (!browserLoginAvailable(ctx.cfg) && await ctx.auth.deviceLoginStatus())
+                    return deviceLoginRequired(ctx, oidc);
                 if (!login_if_needed) {
                     return ok("Session not ready — login required.", {
                         ready: false,
@@ -606,7 +633,7 @@ export function registerAuthTools(server, ctx) {
                         profile_id: ctx.cfg.activeProfileId || inferProfileId(ctx.cfg),
                         ...lockNote(),
                         oidc,
-                        ...(locked ? { next: "Call yaaif_login_device, show the URL and code, and call it again after the user approves; the same code stays valid until it expires." } : {}),
+                        ...(locked ? { next: "Call yaaif_login_device once, show the URL and code, then check yaaif_whoami after approval. Keep pending codes; restart failed/expired attempts only when the user requests a retry." } : {}),
                     });
                 }
                 if (!browserLoginAvailable(ctx.cfg))
@@ -621,6 +648,11 @@ export function registerAuthTools(server, ctx) {
                     await ctx.auth.accessToken();
                 }
                 catch (e) {
+                    if (!(e instanceof ReauthRequiredError) && !(e instanceof IssuerMismatchError)) {
+                        return fail("Session validation temporarily failed; retry without starting another sign-in.", {
+                            ready: false, code: "auth_temporarily_unavailable", retryable: true, reauth_required: false,
+                        });
+                    }
                     if (login_if_needed) {
                         if (!browserLoginAvailable(ctx.cfg))
                             return deviceLoginRequired(ctx, oidc);

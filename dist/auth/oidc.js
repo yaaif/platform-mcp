@@ -1,9 +1,12 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import open from "open";
 import { yaaifFetch } from "../client/tls.js";
 import { renderLoginCallbackPage } from "./callbackPage.js";
+import { beginLogin, readEpoch, revokeLogin } from "./epoch.js";
 import { SessionStore } from "./store.js";
+import { DeviceLoginError, DeviceStateStore, finishDeviceState, withAuthLock } from "./deviceState.js";
+export { DeviceLoginError } from "./deviceState.js";
 /** Browser sign-in needs a browser on this machine; OpenCode runs on a server. */
 export class BrowserLoginUnavailableError extends Error {
     constructor(label) {
@@ -32,6 +35,9 @@ export class RefreshRejectedError extends Error {
         super(message);
         this.name = "RefreshRejectedError";
     }
+}
+export class AuthTemporarilyUnavailableError extends Error {
+    code = "auth_temporarily_unavailable";
 }
 export class ReauthRequiredError extends Error {
     code = "reauth_required";
@@ -110,14 +116,17 @@ function browserFacingVerificationUri(uri, authority, userCode) {
 }
 export class DeviceLoginCancelledError extends Error {
     constructor() {
-        super("device login cancelled by a platform profile switch");
+        super("device login cancelled or superseded");
         this.name = "DeviceLoginCancelledError";
     }
 }
 export class AuthClient {
     cfg;
     profileStore;
-    devicePending = null;
+    deviceTimer;
+    deviceGeneration = 0;
+    deviceScope;
+    deviceAbort;
     /** Lower bound on the device poll interval in seconds (tests lower it). */
     minPollSec = 2;
     constructor(cfg, profileStore) {
@@ -140,9 +149,7 @@ export class AuthClient {
     switchStore(profileId) {
         // A login still polling belongs to the previous profile: stop it, or its
         // failure, minutes later, would be the MCP's last words.
-        if (this.devicePending)
-            this.devicePending.cancelled.value = true;
-        this.devicePending = null;
+        this.stopDevicePolling();
         this.profileStore = SessionStore.forProfile(this.cfg.stateHome, profileId);
     }
     async useProfile(profileId) {
@@ -164,6 +171,8 @@ export class AuthClient {
     async login() {
         if (!browserLoginAvailable(this.cfg))
             throw new BrowserLoginUnavailableError(this.cfg.client.label);
+        const target = this.deviceTarget();
+        target.authGeneration = await withAuthLock(target.store, (guard) => beginLogin(target.store.stateHome, target.authority, guard));
         await this.store.ensureHome(this.cfg.stateHome);
         const verifier = b64url(randomBytes(32));
         const challenge = b64url(createHash("sha256").update(verifier).digest());
@@ -259,7 +268,7 @@ export class AuthClient {
         if (!tokenRes.ok) {
             throw new Error(`token exchange failed (${tokenRes.status}): ${JSON.stringify(raw)}`);
         }
-        const session = await this.persistTokens(raw);
+        const session = await withAuthLock(target.store, (guard) => this.persistTokens(raw, target, guard));
         return { session, auth_url: authUrlStr };
     }
     /**
@@ -271,188 +280,282 @@ export class AuthClient {
      * background so MCP hosts (OpenCode/Cursor) do not hit tool timeouts before the agent
      * can show the code. Pass wait=true for blocking CI flows.
      */
+    deviceTarget() {
+        const store = this.store; // synchronize a profile applied directly to cfg
+        const scope = JSON.stringify([store.path, this.cfg.oidcAuthority, this.cfg.oidcClientId]);
+        if (this.deviceScope && this.deviceScope !== scope)
+            this.stopDevicePolling();
+        this.deviceScope = scope;
+        return { authority: this.cfg.oidcAuthority, clientId: this.cfg.oidcClientId,
+            profileId: this.cfg.activeProfileId || undefined, tenantId: this.cfg.defaultTenantId || undefined, store };
+    }
+    stopDevicePolling() {
+        this.deviceGeneration++;
+        clearTimeout(this.deviceTimer);
+        this.deviceTimer = undefined;
+        this.deviceAbort?.abort();
+    }
+    /** Resume a persisted attempt without ever starting a new authorization. */
+    async resumeDeviceLogin() {
+        const target = this.deviceTarget();
+        const state = await new DeviceStateStore(target.store, target.authority, target.clientId).load();
+        if (state?.status === "pending")
+            this.scheduleDevicePoll(target, state);
+    }
+    async deviceLoginStatus() {
+        const target = this.deviceTarget();
+        const state = await new DeviceStateStore(target.store, target.authority, target.clientId).load();
+        if (!state || state.status === "complete")
+            return undefined;
+        if (state.status === "pending" && state.expires_at <= Date.now()) {
+            return { status: "error", code: "expired_token", attempt_id: state.attempt_id, restart_required: true };
+        }
+        if (state.status === "pending")
+            this.scheduleDevicePoll(target, state);
+        return state.status === "pending"
+            ? { status: "pending", attempt_id: state.attempt_id, verification_uri: state.verification_uri,
+                user_code: state.user_code, expires_at: new Date(state.expires_at).toISOString(),
+                retry_after_ms: Math.max(0, state.next_poll_at - Date.now()) }
+            : { status: "error", code: state.code, attempt_id: state.attempt_id, restart_required: true };
+    }
     async deviceLogin(opts = {}) {
-        const wait = opts.wait === true;
-        // How long a wait=true call blocks. It does not end the login: the code is
-        // polled until Keycloak expires it, so an approval after this still counts.
-        const waitMs = opts.timeout_ms ?? 5 * 60 * 1000;
-        if (this.devicePending) {
-            return this.finishOrReportPending(wait, waitMs);
-        }
-        const store = this.store;
-        await store.ensureHome(this.cfg.stateHome);
-        const target = {
-            authority: this.cfg.oidcAuthority,
-            clientId: this.cfg.oidcClientId,
-            profileId: this.cfg.activeProfileId || undefined,
-            tenantId: this.cfg.defaultTenantId || undefined,
-            store,
-        };
-        const verifier = b64url(randomBytes(32));
-        const challenge = b64url(createHash("sha256").update(verifier).digest());
-        const deviceEndpoint = `${target.authority}/protocol/openid-connect/auth/device`;
-        const startBody = new URLSearchParams({
-            client_id: target.clientId,
-            scope: this.cfg.oidcScopes.join(" "),
-            code_challenge: challenge,
-            code_challenge_method: "S256",
+        const target = this.deviceTarget();
+        const generation = this.deviceGeneration;
+        const stateStore = new DeviceStateStore(target.store, target.authority, target.clientId);
+        const initial = await withAuthLock(target.store, async (checkLock) => {
+            const assertOwned = () => {
+                checkLock();
+                this.deviceTarget();
+                if (generation !== this.deviceGeneration)
+                    throw new DeviceLoginCancelledError();
+            };
+            assertOwned();
+            let state = await stateStore.load();
+            // A completed background poll (possibly in another process) always wins.
+            let session = await target.store.load();
+            if (session?.tokens.access_token) {
+                this.assertIssuerMatch(session);
+                if (!(Date.parse(session.tokens.expiry) - Date.now() > 45_000)) {
+                    try {
+                        session = session.tokens.refresh_token ? await this.refresh(session, target, assertOwned) : null;
+                    }
+                    catch (error) {
+                        if (!(error instanceof RefreshRejectedError))
+                            throw new AuthTemporarilyUnavailableError(`token refresh temporarily failed; retry the call (${String(error)})`);
+                        session = null;
+                    }
+                    if (!session) {
+                        assertOwned();
+                        await target.store.clear();
+                    }
+                }
+                if (session) {
+                    assertOwned();
+                    return { session, state };
+                }
+            }
+            const epoch = await readEpoch(target.store.stateHome, target.authority);
+            if (state?.status === "pending" && epoch && (epoch.logged_out || epoch.generation !== state.auth_generation)) {
+                state = finishDeviceState(state, "cancelled");
+                await stateStore.save(state, assertOwned);
+            }
+            if (state?.status === "pending" && state.expires_at <= Date.now()) {
+                state = finishDeviceState(state, "expired_token");
+                assertOwned();
+                await stateStore.save(state, assertOwned);
+            }
+            // restart applies only to terminal outcomes; it never replaces a live code.
+            if (state?.status === "error" && !opts.restart)
+                throw this.deviceError(state);
+            if (state?.status !== "pending") {
+                target.authGeneration = await beginLogin(target.store.stateHome, target.authority, assertOwned);
+                const verifier = b64url(randomBytes(32));
+                const response = await yaaifFetch(`${target.authority}/protocol/openid-connect/auth/device`, {
+                    method: "POST", timeoutMs: 10_000, signal: AbortSignal.timeout(10_000), retryStaleSocket: false,
+                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                    body: new URLSearchParams({ client_id: target.clientId, scope: this.cfg.oidcScopes.join(" "),
+                        code_challenge: b64url(createHash("sha256").update(verifier).digest()), code_challenge_method: "S256" }),
+                });
+                const text = await response.text();
+                let raw = {};
+                try {
+                    raw = JSON.parse(text);
+                }
+                catch { /* clear configuration error below */ }
+                if (!response.ok || !raw.device_code || !raw.user_code || !(Number(raw.expires_in) > 0)) {
+                    throw new Error(`device auth start failed (${response.status}) at ${target.authority}: check oidc_authority (a Keycloak realm URL such as https://<host>/auth/realms/yaaif) and device grant/PKCE configuration for ${target.clientId}.`);
+                }
+                const interval = Math.max(typeof raw.interval === "number" && raw.interval > 0 ? raw.interval : 5, this.minPollSec) * 1000;
+                state = { version: 1, attempt_id: randomUUID(), status: "pending", authority: target.authority,
+                    client_id: target.clientId, profile_id: target.profileId, auth_generation: target.authGeneration, tenant_id: target.tenantId,
+                    device_code: String(raw.device_code), verifier, user_code: String(raw.user_code),
+                    verification_uri: browserFacingVerificationUri(String(raw.verification_uri_complete ?? raw.verification_uri ?? ""), target.authority, String(raw.user_code)),
+                    expires_at: Date.now() + Number(raw.expires_in) * 1000, interval_ms: interval, next_poll_at: Date.now() + interval };
+                assertOwned();
+                if (generation !== this.deviceGeneration)
+                    throw new DeviceLoginCancelledError();
+                await stateStore.save(state, assertOwned);
+                if (browserLoginAvailable(this.cfg))
+                    openInBrowser(state.verification_uri);
+            }
+            return { session: null, state };
         });
-        const startRes = await yaaifFetch(deviceEndpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: startBody,
-        });
-        const startText = await startRes.text();
-        let startRaw = null;
-        try {
-            startRaw = JSON.parse(startText);
+        if (initial.session)
+            return { status: "complete", session: initial.session,
+                ...(initial.state?.status === "complete" ? { attempt_id: initial.state.attempt_id,
+                    user_code: initial.state.user_code, verification_uri: initial.state.verification_uri } : {}) };
+        const state = initial.state;
+        this.scheduleDevicePoll(target, state);
+        if (opts.wait) {
+            const until = Date.now() + Math.max(0, opts.timeout_ms ?? 300_000);
+            do {
+                if (generation !== this.deviceGeneration)
+                    throw new DeviceLoginCancelledError();
+                const current = await stateStore.load();
+                if (current?.attempt_id !== state.attempt_id)
+                    throw new DeviceLoginCancelledError();
+                if (current?.status === "error")
+                    throw this.deviceError(current);
+                const session = await target.store.load();
+                if (session?.tokens.access_token)
+                    return { status: "complete", session,
+                        verification_uri: state.verification_uri, user_code: state.user_code, attempt_id: state.attempt_id };
+                if (Date.now() >= until)
+                    break;
+                await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, until - Date.now()))));
+            } while (Date.now() <= until);
         }
-        catch {
-            // Not Keycloak: usually an authority without /auth/realms/<realm>.
-        }
-        if (!startRes.ok || !startRaw) {
-            throw new Error(`device auth start failed (${startRes.status}) at ${deviceEndpoint}: ${startText.trim().slice(0, 200) || "empty response"}. ` +
-                (startRaw
-                    ? `Enable oauth2.device.authorization.grant.enabled (and PKCE S256 if required) on the ${target.clientId} Keycloak client.`
-                    : `Check the profile's oidc_authority (a Keycloak realm URL such as https://<host>/auth/realms/yaaif); yaaif_platform_list shows the saved profiles.`));
-        }
-        const deviceCode = String(startRaw.device_code ?? "");
-        const userCode = String(startRaw.user_code ?? "");
-        const verificationUri = browserFacingVerificationUri(String(startRaw.verification_uri_complete ?? startRaw.verification_uri ?? ""), target.authority, userCode);
-        const intervalSec = typeof startRaw.interval === "number" ? startRaw.interval : 5;
-        // Poll for the code's whole life (Keycloak expires_in), not timeout_ms. A
-        // short timeout_ms (agents pass 1000 with wait=false) used to stop the poll
-        // seconds after the code was shown, so the user's approval was never
-        // collected and every retry showed a new code.
-        const expiresSec = typeof startRaw.expires_in === "number" && startRaw.expires_in > 0 ? startRaw.expires_in : 600;
-        const deadline = Date.now() + expiresSec * 1000;
-        if (verificationUri) {
-            // Server-side clients show the URL and code to the user instead.
-            if (browserLoginAvailable(this.cfg)) {
-                openInBrowser(verificationUri, () => {
-                    console.error(`Complete device login at: ${verificationUri} code=${userCode}`);
+        return { status: "pending", verification_uri: state.verification_uri, user_code: state.user_code,
+            expires_at: new Date(state.expires_at).toISOString(), attempt_id: state.attempt_id,
+            retry_after_ms: Math.max(0, state.next_poll_at - Date.now()) };
+    }
+    deviceError(state) {
+        return new DeviceLoginError(state.code || "device_login_failed", state.attempt_id, `Device sign-in ended (${state.code}). Request a new code with restart=true only after the user asks to retry.`);
+    }
+    scheduleDevicePoll(target, state) {
+        if (this.deviceTimer || state.status !== "pending")
+            return;
+        const generation = this.deviceGeneration;
+        const timer = setTimeout(() => {
+            this.deviceTarget();
+            // Keep the timer marked occupied until this tick finishes.
+            void this.pollDeviceOnce(target, generation).then((next) => {
+                if (this.deviceTimer === timer)
+                    this.deviceTimer = undefined;
+                if (generation === this.deviceGeneration && next?.status === "pending")
+                    this.scheduleDevicePoll(target, next);
+            }).catch((error) => {
+                if (this.deviceTimer === timer)
+                    this.deviceTimer = undefined;
+                if (generation !== this.deviceGeneration)
+                    return;
+                if (error.code === "ELOCKED") {
+                    this.scheduleDevicePoll(target, { ...state, next_poll_at: Date.now() + 1000 });
+                    return;
+                }
+                console.error("Device sign-in could not access its persisted state; check storage/lock permissions.");
+                // Surface the error on the next tool call; never replace its code.
+            });
+        }, Math.max(1, Math.min(state.next_poll_at, state.expires_at) - Date.now()));
+        this.deviceTimer = timer;
+        timer.unref();
+    }
+    async pollDeviceOnce(target, generation) {
+        const stateStore = new DeviceStateStore(target.store, target.authority, target.clientId);
+        return withAuthLock(target.store, async (assertOwned) => {
+            let state = await stateStore.load();
+            if (!state || state.status !== "pending" || generation !== this.deviceGeneration)
+                return null;
+            const epoch = await readEpoch(target.store.stateHome, target.authority);
+            if (epoch && (epoch.logged_out || epoch.generation !== state.auth_generation)) {
+                state = finishDeviceState(state, "cancelled");
+                await stateStore.save(state, assertOwned);
+                return state;
+            }
+            if ((await target.store.load())?.tokens.access_token) {
+                state = finishDeviceState(state);
+                assertOwned();
+                await stateStore.save(state, assertOwned);
+                return state;
+            }
+            if (state.expires_at <= Date.now()) {
+                state = finishDeviceState(state, "expired_token");
+                assertOwned();
+                await stateStore.save(state, assertOwned);
+                return state;
+            }
+            if (state.next_poll_at > Date.now())
+                return state;
+            const abort = new AbortController();
+            this.deviceAbort = abort;
+            const timer = setTimeout(() => abort.abort(), Math.min(10_000, state.expires_at - Date.now()));
+            let response;
+            try {
+                response = await yaaifFetch(`${target.authority}/protocol/openid-connect/token`, {
+                    method: "POST", signal: abort.signal, retryStaleSocket: false,
+                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+                        device_code: state.device_code, client_id: target.clientId, code_verifier: state.verifier }),
                 });
             }
-        }
-        const cancelled = { value: false };
-        const pending = {
-            deviceCode,
-            verifier,
-            verificationUri,
-            userCode,
-            intervalSec,
-            deadline,
-            cancelled,
-            pollPromise: this.pollDeviceTokens({
-                deviceCode,
-                verifier,
-                verificationUri,
-                userCode,
-                intervalSec,
-                deadline,
-                cancelled,
-                target,
-            }).finally(() => {
-                if (this.devicePending === pending)
-                    this.devicePending = null;
-            }),
-        };
-        this.devicePending = pending;
-        // wait=false returns before the poll finishes. Attach a handler so a later
-        // rejection cannot crash the MCP process and drop the tool list.
-        void pending.pollPromise.catch((err) => {
-            if (err instanceof DeviceLoginCancelledError)
-                return;
-            console.error(`device login poll failed: ${err instanceof Error ? err.message : String(err)}`);
-        });
-        if (!wait) {
-            return {
-                status: "pending",
-                verification_uri: verificationUri,
-                user_code: userCode,
-                expires_at: new Date(deadline).toISOString(),
-            };
-        }
-        return this.finishOrReportPending(true, waitMs);
-    }
-    // Complete when the poll has finished, else the same code still pending. A
-    // wait=true call blocks up to waitMs; running out reports pending and keeps
-    // polling, so the user can still approve the code already on screen.
-    async finishOrReportPending(wait, waitMs) {
-        const pending = this.devicePending;
-        if (!pending) {
-            throw new Error("no device login in progress");
-        }
-        let timer;
-        const settled = await Promise.race([
-            pending.pollPromise.then((session) => ({ done: true, session })),
-            new Promise((r) => {
-                timer = setTimeout(() => r({ done: false }), wait ? Math.max(waitMs, 0) : 25);
-            }),
-        ]).finally(() => clearTimeout(timer));
-        if (settled.done) {
-            return {
-                status: "complete",
-                session: settled.session,
-                verification_uri: pending.verificationUri,
-                user_code: pending.userCode,
-            };
-        }
-        return {
-            status: "pending",
-            verification_uri: pending.verificationUri,
-            user_code: pending.userCode,
-            expires_at: new Date(pending.deadline).toISOString(),
-        };
-    }
-    async pollDeviceTokens(opts) {
-        const { deviceCode, verifier, verificationUri, userCode, deadline, cancelled, target } = opts;
-        let intervalSec = opts.intervalSec;
-        while (Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, Math.max(intervalSec, this.minPollSec) * 1000));
-            if (cancelled.value)
-                throw new DeviceLoginCancelledError();
-            const pollBody = new URLSearchParams({
-                grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-                device_code: deviceCode,
-                client_id: target.clientId,
-                code_verifier: verifier,
-            });
-            const tokenRes = await yaaifFetch(`${target.authority}/protocol/openid-connect/token`, {
-                method: "POST",
-                headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                body: pollBody,
-            });
-            const tokenText = await tokenRes.text();
-            let raw = {};
-            try {
-                raw = JSON.parse(tokenText);
-            }
             catch {
-                // A proxy error page: poll again, the code may still be approved.
-                if (!tokenRes.ok && tokenRes.status >= 500)
-                    continue;
-                throw new Error(`device auth poll failed (${tokenRes.status}): ${tokenText.trim().slice(0, 200)}`);
+                if (generation !== this.deviceGeneration)
+                    return null;
+                state.interval_ms = Math.max(state.interval_ms * 2, 1000);
+                state.next_poll_at = Date.now() + state.interval_ms;
+                assertOwned();
+                await stateStore.save(state, assertOwned);
+                return state;
             }
-            if (cancelled.value)
-                throw new DeviceLoginCancelledError();
-            if (tokenRes.ok && raw.access_token) {
-                return this.persistTokens(raw, target);
+            finally {
+                clearTimeout(timer);
+                if (this.deviceAbort === abort)
+                    this.deviceAbort = undefined;
             }
-            const err = String(raw.error ?? "");
-            if (err === "slow_down")
-                intervalSec += 5; // RFC 8628 3.5
-            if (err === "authorization_pending" || err === "slow_down")
-                continue;
-            throw new Error(`device auth poll failed: ${JSON.stringify(raw)}`);
-        }
-        throw new Error(`device login timed out. Open ${verificationUri} and enter code ${userCode}`);
+            assertOwned();
+            this.deviceTarget();
+            if (generation !== this.deviceGeneration)
+                return null;
+            // A retryable HTTP failure says nothing about the validity of this code.
+            if (response.status >= 500 || response.status === 429) {
+                state.interval_ms = Math.max(state.interval_ms * 2, 1000);
+            }
+            else {
+                let raw = {};
+                try {
+                    raw = await response.json();
+                }
+                catch { /* terminal malformed response */ }
+                if (response.ok && typeof raw.access_token === "string" && raw.access_token) {
+                    await this.persistTokens(raw, { ...target, tenantId: state.tenant_id, authGeneration: state.auth_generation }, () => {
+                        assertOwned();
+                        this.deviceTarget();
+                        if (generation !== this.deviceGeneration)
+                            throw new DeviceLoginCancelledError();
+                    });
+                    state = finishDeviceState(state);
+                }
+                else if (raw.error === "slow_down")
+                    state.interval_ms += 5000;
+                else if (raw.error !== "authorization_pending")
+                    state = finishDeviceState(state, ["access_denied", "expired_token", "invalid_client", "invalid_grant"].includes(String(raw.error)) ? String(raw.error) : "device_login_failed");
+            }
+            state.next_poll_at = Date.now() + state.interval_ms;
+            assertOwned();
+            await stateStore.save(state, assertOwned);
+            return state;
+        });
     }
-    async persistTokens(raw, target) {
+    async persistTokens(raw, target, assertOwned) {
+        if (!target) {
+            const captured = this.deviceTarget();
+            return withAuthLock(captured.store, (guard) => this.persistTokens(raw, captured, guard));
+        }
         const tokens = tokenSetFromJson(raw);
         const claims = tokens.id_token ? parseIdToken(tokens.id_token) : {};
         const session = {
             tokens,
+            auth_generation: target.authGeneration,
             subject: claims.subject,
             email: claims.email,
             name: claims.name,
@@ -460,7 +563,7 @@ export class AuthClient {
             profile_id: target ? target.profileId : this.cfg.activeProfileId || undefined,
             oidc_authority: target ? target.authority : this.cfg.oidcAuthority,
         };
-        await (target?.store ?? this.store).save(session);
+        await (target?.store ?? this.store).save(session, assertOwned);
         return session;
     }
     async logout(opts = {}) {
@@ -473,38 +576,49 @@ export class AuthClient {
             if (browserLoginAvailable(this.cfg))
                 openInBrowser(end_session_url);
         }
-        await this.store.clear();
+        this.stopDevicePolling();
+        const target = this.deviceTarget();
+        await withAuthLock(target.store, async (assertOwned) => {
+            const states = new DeviceStateStore(target.store, target.authority, target.clientId);
+            assertOwned();
+            await revokeLogin(target.store.stateHome, target.authority, assertOwned);
+            // The epoch invalidates pending attempts even when their file is unreadable.
+            const pending = await states.load().catch(() => null);
+            if (pending)
+                await states.save(finishDeviceState(pending, "cancelled"));
+            await target.store.clear();
+        });
         return { logged_out: true, end_session_url };
     }
     async session() {
         return this.store.load();
     }
     async setTenant(tenantId, tenantName) {
-        const sess = await this.store.load();
-        if (!sess?.tokens.access_token)
-            throw new ReauthRequiredError("not authenticated; call yaaif_login first");
-        this.assertIssuerMatch(sess);
-        sess.tenant_id = tenantId.trim();
-        if (tenantName)
-            sess.tenant_name = tenantName.trim();
-        await this.store.save(sess);
-        return sess;
+        return this.updateSession((session) => {
+            session.tenant_id = tenantId.trim();
+            if (tenantName)
+                session.tenant_name = tenantName.trim();
+        });
     }
     async patchSession(patch) {
-        const sess = await this.store.load();
-        if (!sess?.tokens.access_token)
-            throw new ReauthRequiredError("not authenticated; call yaaif_login first");
-        this.assertIssuerMatch(sess);
-        if (patch.dev_session_id !== undefined)
-            sess.dev_session_id = patch.dev_session_id;
-        if (patch.dev_agent_id !== undefined)
-            sess.dev_agent_id = patch.dev_agent_id;
-        if (patch.tenant_id !== undefined)
-            sess.tenant_id = patch.tenant_id;
-        if (patch.tenant_name !== undefined)
-            sess.tenant_name = patch.tenant_name;
-        await this.store.save(sess);
-        return sess;
+        return this.updateSession((session) => {
+            for (const key of ["dev_session_id", "dev_agent_id", "tenant_id", "tenant_name"]) {
+                if (patch[key] !== undefined)
+                    session[key] = patch[key];
+            }
+        });
+    }
+    async updateSession(update) {
+        const target = this.deviceTarget();
+        return withAuthLock(target.store, async (assertOwned) => {
+            const session = await target.store.load();
+            if (!session?.tokens.access_token)
+                throw new ReauthRequiredError("not authenticated; call yaaif_login_device");
+            this.assertIssuerMatch(session);
+            update(session);
+            await target.store.save(session, assertOwned);
+            return session;
+        });
     }
     async accessToken() {
         let sess = await this.store.load();
@@ -515,10 +629,6 @@ export class AuthClient {
         if (Number.isFinite(expiry) && expiry - Date.now() > 45_000) {
             return { token: sess.tokens.access_token, session: sess };
         }
-        if (!sess.tokens.refresh_token) {
-            await this.store.clear();
-            throw new ReauthRequiredError("access token expired and no refresh token; call yaaif_login again");
-        }
         sess = await this.refreshOnce(sess);
         return { token: sess.tokens.access_token, session: sess };
     }
@@ -526,46 +636,64 @@ export class AuthClient {
      * OpenCode runs tool calls in parallel, so several can find the token expired
      * at once. Rotating refresh tokens only allow one use, so share one refresh.
      */
-    refreshing = null;
+    refreshing = new Map();
     refreshOnce(sess) {
-        if (!this.refreshing) {
-            this.refreshing = this.refreshOrRecover(sess).finally(() => {
-                this.refreshing = null;
-            });
+        const target = this.deviceTarget();
+        const key = JSON.stringify([target.store.path, target.authority, target.clientId]);
+        let pending = this.refreshing.get(key);
+        if (!pending) {
+            pending = this.refreshOrRecover(sess, target).finally(() => { this.refreshing.delete(key); });
+            this.refreshing.set(key, pending);
         }
-        return this.refreshing;
+        return pending;
     }
-    async refreshOrRecover(sess) {
-        const used = sess.tokens.refresh_token;
-        try {
-            return await this.refresh(sess);
-        }
-        catch (e) {
-            if (!(e instanceof RefreshRejectedError)) {
-                // Network errors and 5xx say nothing about the refresh token. Keep the
-                // session so the next call can retry instead of forcing a full login.
-                throw new Error(`token refresh temporarily failed; retry the call (${String(e)})`);
+    async refreshOrRecover(sess, target) {
+        return withAuthLock(target.store, async (assertOwned) => {
+            const current = await target.store.load();
+            if (!current?.tokens.access_token)
+                throw new ReauthRequiredError("not authenticated; call yaaif_login_device");
+            this.assertIssuerMatch(current);
+            if (Date.parse(current.tokens.expiry) - Date.now() > 45_000)
+                return current;
+            sess = current;
+            if (!sess.tokens.refresh_token) {
+                assertOwned();
+                await target.store.clear();
+                throw new ReauthRequiredError("access token expired and no refresh token; call yaaif_login_device");
             }
-            // Another MCP process may have rotated the token and saved it already.
-            const latest = await this.store.load();
-            const latestExpiry = Date.parse(latest?.tokens.expiry ?? "");
-            if (latest?.tokens.access_token && latest.tokens.refresh_token !== used && latestExpiry - Date.now() > 45_000) {
-                return latest;
+            const used = sess.tokens.refresh_token;
+            try {
+                return await this.refresh(sess, target, assertOwned);
             }
-            if (!latest || latest.tokens.refresh_token === used)
-                await this.store.clear();
-            throw new ReauthRequiredError(`token refresh failed; call yaaif_login again (${String(e)})`);
-        }
+            catch (e) {
+                if (!(e instanceof RefreshRejectedError)) {
+                    // Network errors and 5xx say nothing about the refresh token. Keep the
+                    // session so the next call can retry instead of forcing a full login.
+                    throw new AuthTemporarilyUnavailableError(`token refresh temporarily failed; retry the call (${String(e)})`);
+                }
+                // Another MCP process may have rotated the token and saved it already.
+                const latest = await target.store.load();
+                const latestExpiry = Date.parse(latest?.tokens.expiry ?? "");
+                if (latest?.tokens.access_token && latest.tokens.refresh_token !== used && latestExpiry - Date.now() > 45_000) {
+                    return latest;
+                }
+                if (!latest || latest.tokens.refresh_token === used) {
+                    assertOwned();
+                    await target.store.clear();
+                }
+                throw new ReauthRequiredError(`token refresh failed; call yaaif_login again (${String(e)})`);
+            }
+        });
     }
-    async refresh(sess) {
-        const authority = sess.oidc_authority || this.cfg.oidcAuthority;
+    async refresh(sess, target, assertOwned) {
+        const authority = sess.oidc_authority || target.authority;
         const body = new URLSearchParams({
             grant_type: "refresh_token",
             refresh_token: sess.tokens.refresh_token ?? "",
-            client_id: this.cfg.oidcClientId,
+            client_id: target.clientId,
         });
         const tokenRes = await yaaifFetch(`${authority}/protocol/openid-connect/token`, {
-            method: "POST",
+            method: "POST", signal: AbortSignal.timeout(10_000), timeoutMs: 10_000, retryStaleSocket: false,
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
             body,
         });
@@ -581,6 +709,8 @@ export class AuthClient {
             const detail = `refresh token failed (${tokenRes.status}): ${text.trim().slice(0, 300)}`;
             throw tokenRes.status === 400 || tokenRes.status === 401 ? new RefreshRejectedError(detail) : new Error(detail);
         }
+        if (typeof raw.access_token !== "string" || !raw.access_token)
+            throw new Error("token refresh returned no access token");
         sess.tokens = tokenSetFromJson(raw, sess.tokens.refresh_token);
         if (sess.tokens.id_token) {
             const claims = parseIdToken(sess.tokens.id_token);
@@ -589,8 +719,9 @@ export class AuthClient {
             sess.name = claims.name ?? sess.name;
         }
         sess.oidc_authority = authority;
-        sess.profile_id = this.cfg.activeProfileId || sess.profile_id;
-        await this.store.save(sess);
+        sess.profile_id = target.profileId || sess.profile_id;
+        assertOwned();
+        await target.store.save(sess, assertOwned);
         return sess;
     }
 }

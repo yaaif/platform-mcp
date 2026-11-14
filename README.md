@@ -379,3 +379,11 @@ or select a topic: `overview`, `triage`, `repair`, `troubleshooting`, `sources`.
 The [SOP entry point](docs/skill-security.md) explains the source attribution,
 version scope, and per-finding or whole-scan **Fix with IDE** workflow. This uses
 the existing tool slot, including in OpenCode.
+
+Skill scans now accept `scope: "skills"` and `skill_paths` (1–25 existing manifest
+paths) for focused diagnostics; default workspace scope retains release coverage.
+Use `force: true` to bypass 15-minute matching-evidence reuse. Read the report's
+`scope`, `evidence_at`, `reused_from`, progress counters and timing fields rather
+than assuming every submission executes the engine. `action: "cancel"` requires
+`scan_id` and the existing skill-write permission. Focused results never authorize
+workspace activation, and reuse never carries another submission's review.

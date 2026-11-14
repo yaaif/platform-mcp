@@ -7,6 +7,8 @@ export type TokenSet = {
 };
 export type Session = {
     tokens: TokenSet;
+    /** Issuer-wide logout generation; older profile copies stay invalid after a new login. */
+    auth_generation?: string;
     tenant_id?: string;
     tenant_name?: string;
     subject?: string;
@@ -22,13 +24,14 @@ export type Session = {
     dev_agent_id?: string;
 };
 export declare class SessionStore {
+    readonly stateHome: string;
     readonly profileId?: string | undefined;
     readonly path: string;
     constructor(stateHome: string, profileId?: string | undefined);
     static forProfile(stateHome: string, profileId: string): SessionStore;
     ensureHome(stateHome: string): Promise<void>;
     load(): Promise<Session | null>;
-    save(session: Session): Promise<void>;
+    save(session: Session, assertOwned?: () => void): Promise<void>;
     clear(): Promise<void>;
     migrateLegacySession(stateHome: string): Promise<boolean>;
 }

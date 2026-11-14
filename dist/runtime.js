@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { withAuthLock } from "./auth/deviceState.js";
 import { AuthClient } from "./auth/oidc.js";
 import { SessionStore } from "./auth/store.js";
 import { ApiClient } from "./client/http.js";
@@ -37,7 +38,7 @@ export async function createRuntime(client, profileId) {
     const store = SessionStore.forProfile(cfg.stateHome, cfg.activeProfileId);
     await store.ensureHome(cfg.stateHome);
     if (!profileId)
-        await store.migrateLegacySession(cfg.stateHome);
+        await withAuthLock(store, () => store.migrateLegacySession(cfg.stateHome));
     if (cfg.platformLocked) {
         const from = await adoptIssuerSession(cfg.stateHome, store, cfg.activeProfileId, cfg.oidcAuthority).catch(() => null);
         if (from)
@@ -45,6 +46,10 @@ export async function createRuntime(client, profileId) {
     }
     installTlsDispatcher(cfg);
     const auth = new AuthClient(cfg, store);
+    await auth.resumeDeviceLogin().catch(() => {
+        // Keep diagnostic/auth tools available when private state needs repair.
+        console.error("Cannot resume device sign-in; check authentication state storage permissions and contents.");
+    });
     return {
         cfg,
         store,

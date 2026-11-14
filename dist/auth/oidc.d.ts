@@ -1,5 +1,6 @@
 import type { Config } from "../config.js";
 import { SessionStore, type Session } from "./store.js";
+export { DeviceLoginError } from "./deviceState.js";
 /** Browser sign-in needs a browser on this machine; OpenCode runs on a server. */
 export declare class BrowserLoginUnavailableError extends Error {
     constructor(label: string);
@@ -14,6 +15,9 @@ export declare function openInBrowser(url: string, onFail?: (error: unknown) => 
 /** The identity provider refused the refresh token itself (invalid_grant, revoked, expired). */
 export declare class RefreshRejectedError extends Error {
     constructor(message: string);
+}
+export declare class AuthTemporarilyUnavailableError extends Error {
+    readonly code = "auth_temporarily_unavailable";
 }
 export declare class ReauthRequiredError extends Error {
     readonly code = "reauth_required";
@@ -31,7 +35,10 @@ export declare class DeviceLoginCancelledError extends Error {
 export declare class AuthClient {
     private readonly cfg;
     private profileStore;
-    private devicePending;
+    private deviceTimer?;
+    private deviceGeneration;
+    private deviceScope?;
+    private deviceAbort?;
     /** Lower bound on the device poll interval in seconds (tests lower it). */
     minPollSec: number;
     constructor(cfg: Config, profileStore: SessionStore);
@@ -58,18 +65,27 @@ export declare class AuthClient {
      * background so MCP hosts (OpenCode/Cursor) do not hit tool timeouts before the agent
      * can show the code. Pass wait=true for blocking CI flows.
      */
+    private deviceTarget;
+    stopDevicePolling(): void;
+    /** Resume a persisted attempt without ever starting a new authorization. */
+    resumeDeviceLogin(): Promise<void>;
+    deviceLoginStatus(): Promise<Record<string, unknown> | undefined>;
     deviceLogin(opts?: {
         timeout_ms?: number;
         wait?: boolean;
+        restart?: boolean;
     }): Promise<{
         status: "complete" | "pending";
         session?: Session;
-        verification_uri: string;
-        user_code: string;
+        verification_uri?: string;
+        user_code?: string;
         expires_at?: string;
+        attempt_id?: string;
+        retry_after_ms?: number;
     }>;
-    private finishOrReportPending;
-    private pollDeviceTokens;
+    private deviceError;
+    private scheduleDevicePoll;
+    private pollDeviceOnce;
     private persistTokens;
     logout(opts?: {
         endSession?: boolean;
@@ -80,6 +96,7 @@ export declare class AuthClient {
     session(): Promise<Session | null>;
     setTenant(tenantId: string, tenantName?: string): Promise<Session>;
     patchSession(patch: Partial<Pick<Session, "dev_session_id" | "dev_agent_id" | "tenant_id" | "tenant_name">>): Promise<Session>;
+    private updateSession;
     accessToken(): Promise<{
         token: string;
         session: Session;

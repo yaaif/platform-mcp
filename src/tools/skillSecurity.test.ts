@@ -420,3 +420,32 @@ test("SOP topics provide focused guidance and remain in the existing OpenCode sl
   assert.ok(OPENCODE_TOOL_ALLOWLIST_SET.has("yaaif_skill_security"));
   assert.ok(OPENCODE_TOOL_ALLOWLIST_SET.size <= 120);
 });
+
+test("focused scan, force and cancellation remain available in the unified IDE tool", async () => {
+  const { run, calls } = securityFixture();
+  await run({
+    action: "scan",
+    branch: "main",
+    scope: "skills",
+    skill_paths: ["one/SKILL.md"],
+    force: true,
+  });
+  assert.deepEqual(calls[0].slice(0, 3), [
+    "POST",
+    "/api/skills/security/scans?branch=main",
+    {
+      workspace_fingerprint: undefined,
+      scope: "skills",
+      skill_paths: ["one/SKILL.md"],
+      force: true,
+    },
+  ]);
+  await run({ action: "cancel", scan_id: "scan/id" });
+  assert.deepEqual(calls[1], [
+    "POST",
+    "/api/skills/security/scans/scan%2Fid/cancel",
+    {},
+  ]);
+  const invalid = await run({ action: "cancel" });
+  assert.equal(invalid.isError, true);
+});
