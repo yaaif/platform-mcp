@@ -31,6 +31,15 @@ export function openInBrowser(url: string, onFail: (error: unknown) => void = ()
   void open(url)
     .then((child) => {
       child.on("error", onFail);
+      // The `open` package vendors xdg-open, so a machine with no browser
+      // still spawns a process. That process exits non-zero instead of
+      // emitting "error", and it is unref'd, so the exit has to be observed
+      // or the failure never reaches the caller.
+      child.on("exit", (code, signal) => {
+        if (signal || (typeof code === "number" && code !== 0)) {
+          onFail(new Error(`browser launcher failed (${signal || code})`));
+        }
+      });
     })
     .catch(onFail);
 }

@@ -29,8 +29,11 @@ test("a missing browser launcher is reported, not thrown", async () => {
   process.env.PATH = "/nonexistent";
   try {
     const failure = await new Promise<unknown>((resolve) => {
-      openInBrowser("https://example.invalid/", resolve);
-      setTimeout(() => resolve("no failure reported"), 3000).unref();
+      const timer = setTimeout(() => resolve("no failure reported"), 3000);
+      openInBrowser("https://example.invalid/", (error) => {
+        clearTimeout(timer);
+        resolve(error);
+      });
     });
     assert.notEqual(failure, "no failure reported");
   } finally {

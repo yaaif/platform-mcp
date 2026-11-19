@@ -33,7 +33,7 @@
     "start:codex": "node dist/cli.js --client codex",
     "start:claude": "node dist/cli.js --client claude",
     "start:opencode": "node dist/cli.js --client opencode",
-    "prepublishOnly": "npm test && npm run build"
+    "prepublishOnly": "npm run build && npm test"
   },
   "engines": {
     "node": ">=20"
