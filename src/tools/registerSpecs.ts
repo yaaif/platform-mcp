@@ -376,7 +376,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     "yaaif_agent_spec_update_segment",
     {
       description:
-        "Update one Scenario segment (overview, architecture, workflow_design, benefits, …).",
+        "Update one Scenario segment (overview, architecture, workflow_design, benefits, managed_objects, …). managed_objects payload: {version: 1, graders, triggers, sandbox_environments}; graders/triggers name their workflow by workflow_slot_key; never put a webhook_secret in it. Saving only declares; preview then apply a to_objects sync to create, update or delete the objects.",
       inputSchema: {
         spec_id: z.string(),
         expected_version: expectedVersionSchema,
@@ -509,7 +509,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     "yaaif_agent_spec_sync_from_objects",
     {
       description:
-        "Adopt live catalog objects into the Scenario (explicit). Overwrites Scenario-owned names and workflow graphs. Preview with yaaif_agent_spec_sync_preview (from_objects), then apply. Not the default finish step after create/bind.",
+        "Adopt live catalog objects into the Scenario (explicit). Overwrites Scenario-owned names, workflow graphs and the managed_objects entries (graders, triggers, sandbox environments) with their live state. Preview with yaaif_agent_spec_sync_preview (from_objects), then apply. Not the default finish step after create/bind.",
       inputSchema: {
         spec_id: z.string(),
         expected_version: expectedVersionSchema,
@@ -535,7 +535,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     "yaaif_agent_spec_sync_to_objects",
     {
       description:
-        "Apply Scenario-owned names and workflow_design onto bound catalog objects. Preview with yaaif_agent_spec_sync_preview (to_objects), then apply. Skill pack files are not overwritten.",
+        "Apply Scenario-owned names and workflow_design onto bound catalog objects, and create, update or delete the managed_objects (graders, triggers, sandbox environments). Preview with yaaif_agent_spec_sync_preview (to_objects), then apply. Skill pack files are not overwritten.",
       inputSchema: {
         spec_id: z.string(),
         expected_version: expectedVersionSchema,
@@ -1118,7 +1118,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     "yaaif_agent_spec_sync_preview",
     {
       description:
-        "Preview apply (to_objects: spec → catalog) or adopt (from_objects: catalog → spec). Read-only; must precede sync apply.",
+        "Preview apply (to_objects: spec → catalog) or adopt (from_objects: catalog → spec). Read-only; must precede sync apply. Lists only real changes, including managed_objects create/update/replace/delete; an unchanged Scenario previews nothing. Returns the preview_id (single use, 15 minutes) for apply.",
       inputSchema: {
         spec_id: z.string(),
         direction: z.enum(["from_objects", "to_objects"]),
@@ -1142,7 +1142,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     "yaaif_agent_spec_sync_apply",
     {
       description:
-        "Apply a reviewed preview: to_objects writes the Scenario onto bound catalog objects; from_objects adopts live catalog drift into the Scenario.",
+        "Apply a reviewed preview with its preview_id and the current expected_version: to_objects writes the Scenario onto bound catalog objects and creates, updates or deletes its managed_objects (an entry removed from the segment deletes the object the Scenario created); from_objects adopts live catalog drift, managed objects included, into the Scenario.",
       inputSchema: {
         spec_id: z.string(),
         expected_version: expectedVersionSchema,
