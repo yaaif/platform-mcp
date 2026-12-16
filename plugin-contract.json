@@ -177,15 +177,30 @@
     "maxTools": 120,
     "requiredExpose": [
       "yaaif_features",
-      "yaaif_wiki_pages_list",
-      "yaaif_wiki_page_get",
-      "yaaif_wiki_graph",
-      "yaaif_wiki_common_status",
-      "yaaif_platform_update_status",
-      "yaaif_platform_update_jobs_list",
-      "yaaif_platform_update_job_get",
+      "yaaif_credentials",
+      "yaaif_wiki",
+      "yaaif_updates",
       "yaaif_skill_security"
     ],
-    "notes": "Curated for model tool limits. Advanced/destructive administration, duplicate aliases, Wiki proposal/rebuild inspection and other specialized tools remain available in other IDEs and yaaif tools call. Wiki and platform-update tools are read-only."
+    "requiredRouters": [
+      "yaaif_access",
+      "yaaif_agents",
+      "yaaif_api_keys",
+      "yaaif_credentials",
+      "yaaif_deployments",
+      "yaaif_desktop",
+      "yaaif_files",
+      "yaaif_mcp",
+      "yaaif_migration",
+      "yaaif_operations",
+      "yaaif_plans",
+      "yaaif_scenarios",
+      "yaaif_scenario_admin",
+      "yaaif_skills",
+      "yaaif_updates",
+      "yaaif_wiki",
+      "yaaif_workflows"
+    ],
+    "notes": "OpenCode exposes stable auth, diagnostics, docs, local-tool, governance and read-only tools plus function-based domain routers. Router action=help returns the original operation descriptions and JSON schemas. Other IDEs and the CLI retain the full flat tool contract. Wiki and platform-update operations are read-only."
   }
 }

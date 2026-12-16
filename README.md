@@ -41,9 +41,32 @@ source <(yaaif completion zsh)
 yaaif completion fish | source
 ```
 
-Wiki tools cover pages, graph, Common status, proposals and rebuild inspection. Platform-update tools cover current status and release jobs. Both families are read-only: page/proposal decisions, rebuild start/cancel, release checks, job cancellation and upgrades remain in their authorized Admin UI or installer surfaces. OpenCode exposes a bounded subset of these reads to respect its tool budget.
+Wiki tools cover pages, graph, Common status, proposals and rebuild inspection. Platform-update tools cover current status and release jobs. Both families are read-only: page/proposal decisions, rebuild start/cancel, release checks, job cancellation and upgrades remain in their authorized Admin UI or installer surfaces. OpenCode exposes these reads through the `yaaif_wiki` and `yaaif_updates` routers.
 
 `yaaif_features` probes agents, Scenarios, Credentials, Wiki and platform updates with GET-only requests. `available` means the route and caller access work, `permission_denied` means the backend supports the feature but the caller lacks its named permission, `unavailable` means the backend needs an upgrade, and `error` indicates a transport/service failure. Doctor includes the same `feature_*` checks.
+
+### OpenCode function routers
+
+Other IDEs and the CLI keep the full flat MCP tool contract. OpenCode registers stable authentication, diagnostics, docs, local-tool, governance, file-workflow and common read-only tools, plus these domain routers:
+
+| Router | Function |
+| --- | --- |
+| `yaaif_skills` / `yaaif_agents` | Skill and agent authoring |
+| `yaaif_scenarios` / `yaaif_scenario_admin` / `yaaif_plans` | Light Scenario authoring, advanced lifecycle and plan execution |
+| `yaaif_workflows` / `yaaif_operations` | Ambient workflows, investigations, run control and approvals |
+| `yaaif_mcp` / `yaaif_deployments` | MCP catalog, source and Kubernetes deployments |
+| `yaaif_credentials` / `yaaif_api_keys` | External credentials and deployment API keys |
+| `yaaif_desktop` / `yaaif_files` | Desktop packages and file operations |
+| `yaaif_access` / `yaaif_migration` | Tenant access and profile/catalog migration |
+| `yaaif_wiki` / `yaaif_updates` | Read-only Wiki and release inspection |
+
+Pass the operation as `action` and the original tool input in `arguments`. Use `action="help"` to list operations with their original descriptions and JSON schemas, or add `operation` for one schema. For example:
+
+```json
+{"action":"get","arguments":{"agent_id":"agent-1"}}
+```
+
+This calls the same handler and validation schema as `yaaif_agent_get` on the other clients. OpenCode's default `build`, `plan` and `general` agents expose the complete compact registry, so cross-domain work continues in the current session with the same ids and context. Specialist slash commands offer optional focused modes with narrower permissions.
 
 Plugin lifecycle commands are `yaaif plugins list`, `check`, `install`, and `update`. Use `--plugin-src` for a source override or offline install; marketplace-managed IDEs report their native update action. `plugins check --online` additionally compares npm metadata, while offline checks inspect local manifests and launch commands.
 
@@ -211,20 +234,20 @@ The installer builds `yaaif-jetbrains-1.7.0-base.jar`, backs up any previous `ya
 
 ## File generation and editing (all IDEs and OpenCode)
 
-Four tools call the platform's file generator and manipulator, so a prompt such as "turn this table into an Excel
+Four operations call the platform's file generator and manipulator, so a prompt such as "turn this table into an Excel
 file", "merge these two PDFs" or "fill the invoice template" produces a real, styled file (a download card in the
-session) without hand-writing bytes. They map to the agent-service local tools of the same name and are on the
-OpenCode allowlist.
+session) without hand-writing bytes. They map to the agent-service local tools of the same name. Other IDEs expose
+the tools below; OpenCode uses the corresponding `yaaif_files` action.
 
-| Tool | Arguments | Result |
+| Full IDE tool | OpenCode action | Arguments | Result |
 |---|---|---|
-| `yaaif_file_generate` | `format` (csv, tsv, xlsx, docx, pptx, md, html, pdf), `name`, `source` (one of `markdown`, `sheets`, `outline`, `table_ref`, `file_id`), `options` | A new file |
-| `yaaif_file_convert` | `file_id`, `to`, `name`, `options` | csv⇄xlsx, md→docx/pptx/html/pdf, docx/xlsx/pptx→pdf, any document→md/txt |
-| `yaaif_file_transform` | `file_id`, `operations[]`, `output_name`, `sheet`, `format`, `mode` | Edited copy (filter, sort, compute, group, join; PDF merge/split/extract/rotate; docx/md section replace; xlsx cell edits) |
-| `yaaif_file_fill_template` | `template_file_id`, `data`, `output_name`, `to_pdf` | Filled copy of a docx/xlsx/md template with `{{placeholders}}` and `{{#rows}}` loops |
+| `yaaif_file_generate` | `generate` | `format` (csv, tsv, xlsx, docx, pptx, md, html, pdf), `name`, `source` (one of `markdown`, `sheets`, `outline`, `table_ref`, `file_id`), `options` | A new file |
+| `yaaif_file_convert` | `convert` | `file_id`, `to`, `name`, `options` | csv⇄xlsx, md→docx/pptx/html/pdf, docx/xlsx/pptx→pdf, any document→md/txt |
+| `yaaif_file_transform` | `transform` | `file_id`, `operations[]`, `output_name`, `sheet`, `format`, `mode` | Edited copy (filter, sort, compute, group, join; PDF merge/split/extract/rotate; docx/md section replace; xlsx cell edits) |
+| `yaaif_file_fill_template` | `fill_template` | `template_file_id`, `data`, `output_name`, `to_pdf` | Filled copy of a docx/xlsx/md template with `{{placeholders}}` and `{{#rows}}` loops |
 
 Pass the arguments inside `arguments` and call `yaaif_dev_session_ensure` first so the files land in your authoring
-session. Source files are read with the caller's file permissions; the original is never modified (`mode: "new_version"`
+session. On OpenCode, put the operation inputs inside the router's `arguments` object. Source files are read with the caller's file permissions; the original is never modified (`mode: "new_version"`
 stores the result as the next version of the same artifact). Full reference: `agent-service/docs/file-generation.md`.
 
 ---
@@ -368,8 +391,8 @@ file paths and bounded diagnostics rather than discarding them into truncated
 HTTP strings.
 
 `yaaif_skill_security_scan` and `yaaif_skill_security_report` remain compatible
-for existing clients. OpenCode exposes the unified tool within its existing
-120-tool budget. File tree/read/write/validate tools and local lifecycle aliases
+for existing clients. OpenCode exposes the unified tool within its compact
+surface and 120-tool budget. File tree/read/write/validate tools and local lifecycle aliases
 now accept `branch`; the write tool also accepts `if_match`.
 
 ### SkillSpector SOP for IDE repairs

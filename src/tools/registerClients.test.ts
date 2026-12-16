@@ -4,6 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { clientDescriptor } from "../config.js";
 import type { Ctx } from "./ctx.js";
 import { registerAllTools } from "./register.js";
+import { OPENCODE_TOOL_ALLOWLIST } from "./opencodeAllowlist.js";
 
 function registeredNames(client: "cursor" | "vscode" | "intellij" | "codex" | "claude" | "opencode"): string[] {
   const names: string[] = [];
@@ -17,7 +18,7 @@ function registeredNames(client: "cursor" | "vscode" | "intellij" | "codex" | "c
   return names.sort();
 }
 
-test("editor descriptors share the full YAAIF MCP tool contract", () => {
+test("editor descriptors share the full contract and OpenCode uses its compact contract", () => {
   const cursor = registeredNames("cursor");
   const vscode = registeredNames("vscode");
   const intellij = registeredNames("intellij");
@@ -33,6 +34,8 @@ test("editor descriptors share the full YAAIF MCP tool contract", () => {
   assert.deepEqual(claude, cursor);
   assert.equal(cursor.includes("yaaif_mcp_source_pull"), false);
   assert.equal(cursor.includes("yaaif_mcp_source_push"), false);
-  const opencodeOnly = opencode.filter((name) => !cursor.includes(name));
-  assert.deepEqual(opencodeOnly, ["yaaif_mcp_source_pull", "yaaif_mcp_source_push"]);
+  assert.deepEqual(opencode, [...OPENCODE_TOOL_ALLOWLIST].sort());
+  assert.ok(opencode.length < 120);
+  assert.equal(opencode.includes("yaaif_mcp_source_pull"), false);
+  assert.equal(opencode.includes("yaaif_mcp"), true);
 });

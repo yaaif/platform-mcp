@@ -9,14 +9,14 @@ import { clientDescriptor } from "../config.js";
 const root = new URL("../../../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 const monorepo = existsSync(
-  new URL("docker/opencode/agents/yaaif-governance.md", root),
+  new URL("deploy/docker/opencode/agents/yaaif-governance.md", root),
 );
 
 test(
   "OpenCode governance routing exposes a bounded tool set and denies direct mutation tools",
   { skip: !monorepo },
   () => {
-    const agent = read("docker/opencode/agents/yaaif-governance.md");
+    const agent = read("deploy/docker/opencode/agents/yaaif-governance.md");
     const rules = [...agent.matchAll(/^  "([^"]+)": (allow|deny)$/gm)].map(
       ([, pattern, effect]) => ({ pattern, effect }),
     );
@@ -51,7 +51,7 @@ test(
     assert.equal(allowed("yaaif_local_tool_call"), false);
     assert.equal(allowed("yaaif_ambient_run_stop"), false);
     assert.match(
-      read("docker/opencode/command/yaaif-governance.md"),
+      read("deploy/docker/opencode/command/yaaif-governance.md"),
       /^agent: yaaif-governance$/m,
     );
   },
@@ -62,7 +62,7 @@ test(
   { skip: !monorepo },
   () => {
     const folders = [
-      "docker/opencode/skills",
+      "deploy/docker/opencode/skills",
       "integrations/cursor-plugin/skills",
       "integrations/claude-plugin/skills",
       "integrations/codex-plugin/plugins/yaaif-platform/skills",

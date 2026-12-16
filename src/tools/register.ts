@@ -27,6 +27,8 @@ import { registerApiKeyTools } from "./registerApiKeys.js";
 import { registerMcpDeploymentTools } from "./registerMcpDeployments.js";
 import { registerUserTools } from "./registerUsers.js";
 import { registerCredentialTools } from "./registerCredentials.js";
+import { captureTools } from "./toolRegistry.js";
+import { registerOpenCodeTools } from "./opencodeRouters.js";
 import { cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +37,15 @@ import { execFileSync } from "node:child_process";
 export type { Ctx } from "./ctx.js";
 
 export function registerAllTools(server: McpServer, ctx: Ctx): void {
+  if (ctx.cfg.client.id === "opencode") {
+    const registry = captureTools((target) => registerFullTools(target, ctx));
+    registerOpenCodeTools(server, registry);
+    return;
+  }
+  registerFullTools(server, ctx);
+}
+
+function registerFullTools(server: McpServer, ctx: Ctx): void {
   registerAuthTools(server, ctx);
   registerGovernanceTools(server, ctx);
   registerWikiTools(server, ctx);

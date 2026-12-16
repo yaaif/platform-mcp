@@ -3,7 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { clientDescriptor } from "../config.js";
-import { OPENCODE_TOOL_ALLOWLIST } from "./opencodeAllowlist.js";
+import { OPENCODE_ROUTERS, OPENCODE_TOOL_ALLOWLIST } from "./opencodeAllowlist.js";
 import { registerAllTools } from "./register.js";
 import type { Ctx } from "./ctx.js";
 
@@ -20,7 +20,7 @@ test("plugin contract covers registered families and required tools", async () =
     mcpPackage: string;
     registrationModules: string[];
     requiredTools: Record<string, string[]>;
-    openCode: { maxTools: number; requiredExpose: string[] };
+    openCode: { maxTools: number; requiredExpose: string[]; requiredRouters: string[] };
   };
   const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
   const registerSource = await readFile(new URL("./register.ts", import.meta.url), "utf8");
@@ -38,7 +38,11 @@ test("plugin contract covers registered families and required tools", async () =
   assert.ok(OPENCODE_TOOL_ALLOWLIST.length <= contract.openCode.maxTools);
   assert.ok(contract.openCode.maxTools <= 128);
   for (const tool of OPENCODE_TOOL_ALLOWLIST) assert.ok(opencode.includes(tool), `${tool} is not registered for OpenCode`);
-  for (const tool of [...contract.requiredTools.credentials, ...contract.openCode.requiredExpose]) {
+  for (const tool of contract.openCode.requiredExpose) {
     assert.ok(OPENCODE_TOOL_ALLOWLIST.includes(tool), `${tool} missing from required OpenCode exposure`);
   }
+  assert.deepEqual(
+    [...contract.openCode.requiredRouters].sort(),
+    OPENCODE_ROUTERS.map((router) => router.name).sort(),
+  );
 });
