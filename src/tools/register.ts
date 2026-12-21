@@ -6,7 +6,7 @@ import { registerMigrationTools } from "./registerMigration.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { fail, ok } from "./helpers.js";
-import type { Ctx } from "./ctx.js";
+import { pinnedRequestOptions, type Ctx } from "./ctx.js";
 import { appendClampedLimit, clampCatalogLimit } from "../lib/catalogLimits.js";
 import { mergeSkillIds } from "../lib/mergeSkillIds.js";
 import { ENGINE_SPINE_ONLY_WARNING, isEngineSpineOnlyGraph } from "../lib/workflowGraph.js";
@@ -24,10 +24,11 @@ import { registerFileTools } from "./registerFiles.js";
 import { registerFileWorkflowTools } from "./registerFileWorkflows.js";
 import { registerOpsSupportTools } from "./registerOpsSupport.js";
 import { registerApiKeyTools } from "./registerApiKeys.js";
+import { registerMcpSourceTools } from "./registerMcpSource.js";
 import { registerMcpDeploymentTools } from "./registerMcpDeployments.js";
 import { registerUserTools } from "./registerUsers.js";
 import { registerCredentialTools } from "./registerCredentials.js";
-import { captureTools } from "./toolRegistry.js";
+import { captureTools, parseToolArguments, type PlanCallValidator } from "./toolRegistry.js";
 import { registerOpenCodeTools } from "./opencodeRouters.js";
 import { cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,12 +38,20 @@ import { execFileSync } from "node:child_process";
 export type { Ctx } from "./ctx.js";
 
 export function registerAllTools(server: McpServer, ctx: Ctx): void {
+  const validators = new Map<string, PlanCallValidator>();
+  const registry = captureTools(target => registerFullTools(target, {
+    ...ctx, planValidators: validators,
+    readPlanRecovery: (source, args, extra) => {
+      const definition = registry.get(source);
+      if (!definition) throw new Error("The recovery tool is unavailable.");
+      return definition.handler(parseToolArguments(definition, args), extra);
+    },
+  }));
   if (ctx.cfg.client.id === "opencode") {
-    const registry = captureTools((target) => registerFullTools(target, ctx));
-    registerOpenCodeTools(server, registry);
-    return;
+    registerOpenCodeTools(server, registry, validators);
+  } else {
+    for (const name of registry.names()) registry.registerInto(server, name, validators);
   }
-  registerFullTools(server, ctx);
 }
 
 function registerFullTools(server: McpServer, ctx: Ctx): void {
@@ -55,6 +64,7 @@ function registerFullTools(server: McpServer, ctx: Ctx): void {
   registerAmbient(server, ctx);
   registerMcp(server, ctx);
   registerMcpDeploymentTools(server, ctx);
+  registerMcpSourceTools(server, ctx);
   registerApiKeyTools(server, ctx);
   registerUserTools(server, ctx);
   registerCredentialTools(server, ctx);
@@ -292,28 +302,30 @@ function registerSkills(server: McpServer, ctx: Ctx): void {
 
 function registerAmbient(server: McpServer, ctx: Ctx): void {
   server.registerTool("yaaif_agent_list", {
-    description: "List agent definitions in the tenant (chat and workflow).",
+    description: "List agent definitions. Filter by agent_type (skills, workflow, desktop) and use pagination.next_offset for the next page.",
     inputSchema: {
       q: z.string().optional(),
       agent_type: z.string().optional(),
       limit: z.number().optional(),
+      offset: z.number().int().min(0).max(100000).optional(),
     },
-  }, async ({ q, agent_type, limit }) => {
-    // Fetch a wider page then filter client-side — backend ignores agent_type today.
+  }, async ({ q, agent_type, limit, offset }) => {
     const params = new URLSearchParams();
+    const want = (agent_type || "").trim().toLowerCase();
     if (q) params.set("q", q);
+    if (want) params.set("agent_type", want);
     params.set("limit", String(clampCatalogLimit(limit, 50)));
+    if (offset !== undefined) params.set("offset", String(offset));
     const path = `/api/agents?${params}`;
     try {
       const result = await ctx.api.agentJSON<Record<string, unknown>>("GET", path);
       const items = Array.isArray(result?.items) ? result.items as Record<string, unknown>[] : [];
-      const want = (agent_type || "").trim().toLowerCase();
+      // Older agent services ignore agent_type. Keep their raw pagination so callers can advance.
       const filtered = want
         ? items.filter((a) => String(a.agent_type ?? "").toLowerCase() === want)
         : items;
-      const capped = limit && limit > 0 ? filtered.slice(0, limit) : filtered;
       return ok("Listed agents.", {
-        result: { ...result, items: capped, filtered_by_agent_type: want || null, unfiltered_count: items.length },
+        result: { ...result, items: filtered, filtered_by_agent_type: want || null, unfiltered_count: items.length },
       });
     } catch (e) { return fail(String(e)); }
   });
@@ -424,7 +436,7 @@ function registerAmbient(server: McpServer, ctx: Ctx): void {
       mode: z.string().optional(),
       workflow_async_enabled: z.boolean().optional(),
       requires_approval: z.boolean().optional(),
-      policy: z.record(z.unknown()).optional(),
+      policy: z.record(z.string(), z.unknown()).optional(),
       spec_id: z.string().optional(),
       slot_key: z.string().optional(),
     },
@@ -453,13 +465,13 @@ function registerAmbient(server: McpServer, ctx: Ctx): void {
     inputSchema: {
       ambient_agent_id: z.string(),
       name: z.string(),
-      workflow_graph: z.record(z.unknown()).optional(),
+      workflow_graph: z.record(z.string(), z.unknown()).optional(),
       description: z.string().optional(),
       enabled: z.boolean().optional(),
       workflow_async_enabled: z.boolean().optional(),
       requires_approval: z.boolean().optional(),
-      policy: z.record(z.unknown()).optional(),
-      trigger_rules: z.array(z.record(z.unknown())).optional(),
+      policy: z.record(z.string(), z.unknown()).optional(),
+      trigger_rules: z.array(z.record(z.string(), z.unknown())).optional(),
       spec_id: z.string().optional(),
       slot_key: z.string().optional(),
     },
@@ -523,9 +535,9 @@ function registerAmbient(server: McpServer, ctx: Ctx): void {
       enabled: z.boolean().optional(),
       workflow_async_enabled: z.boolean().optional(),
       requires_approval: z.boolean().optional(),
-      policy: z.record(z.unknown()).optional(),
-      workflow_graph: z.record(z.unknown()).optional(),
-      trigger_rules: z.array(z.record(z.unknown())).optional(),
+      policy: z.record(z.string(), z.unknown()).optional(),
+      workflow_graph: z.record(z.string(), z.unknown()).optional(),
+      trigger_rules: z.array(z.record(z.string(), z.unknown())).optional(),
       expected_updated_at: z.string().optional(),
     },
   }, async (args) => {
@@ -555,7 +567,7 @@ function registerAmbient(server: McpServer, ctx: Ctx): void {
       entity_type: z.string(),
       entity_id: z.string(),
       source: z.string().optional(),
-      payload: z.record(z.unknown()).optional(),
+      payload: z.record(z.string(), z.unknown()).optional(),
       user_id: z.string().optional(),
     },
   }, async (args) => {
@@ -588,7 +600,7 @@ function registerAmbient(server: McpServer, ctx: Ctx): void {
       signal_event_type: z.string(),
       signal_entity_type: z.string(),
       signal_entity_id: z.string().optional(),
-      input_vars: z.record(z.unknown()).optional(),
+      input_vars: z.record(z.string(), z.unknown()).optional(),
       enabled: z.boolean().optional(),
     },
   }, async (args) => {
@@ -720,8 +732,13 @@ function registerMcp(server: McpServer, ctx: Ctx): void {
           "yaaif_deployment_settings_status (confirm method / gitops health)",
           "Implement tools from contracts",
           "Build and push container image",
-          "Call yaaif_mcp_deployment_create + deploy + register",
-          "If the MCP calls platform APIs: yaaif_api_key_create + yaaif_api_key_bind_deployment",
+          ...(ctx.cfg.client.id === "opencode" ? [
+            "Use yaaif_deployments actions create, deploy and register.",
+            "If the MCP calls platform APIs, use yaaif_api_keys actions create and bind_deployment.",
+          ] : [
+            "Call yaaif_mcp_deployment_create + deploy + register",
+            "If the MCP calls platform APIs: yaaif_api_key_create + yaaif_api_key_bind_deployment",
+          ]),
         ],
       });
     } catch (e) { return fail(String(e)); }
@@ -738,8 +755,8 @@ function registerMcp(server: McpServer, ctx: Ctx): void {
       server_id: z.string().optional(),
       enabled: z.boolean().optional(),
       timeout_seconds: z.number().optional(),
-      headers: z.record(z.unknown()).optional(),
-      env: z.record(z.unknown()).optional(),
+      headers: z.record(z.string(), z.unknown()).optional(),
+      env: z.record(z.string(), z.unknown()).optional(),
       spec_id: z.string().optional(),
       slot_key: z.string().optional(),
     },
@@ -863,12 +880,22 @@ function registerMcp(server: McpServer, ctx: Ctx): void {
   });
 
   server.registerTool("yaaif_mcp_server_get", {
-    description: "Get one external MCP server (and its tools) by id.",
-    inputSchema: { server_id: z.string() },
-  }, async ({ server_id }) => {
+    description: "Get one external MCP server and its tools. Include credential profiles to review the default profile revision and audience before rebinding headers. Include credential mappings to inspect the current slot assignments.",
+    inputSchema: { server_id: z.string(), include_credential_profiles: z.boolean().optional(), include_credential_mappings: z.boolean().optional() },
+  }, async ({ server_id, include_credential_profiles, include_credential_mappings }) => {
     try {
+      const path = `/api/mcp-tools/servers/${encodeURIComponent(server_id)}`;
+      const request = include_credential_profiles || include_credential_mappings ? await pinnedRequestOptions(ctx) : undefined;
+      const profiles = include_credential_profiles
+        ? await ctx.api.agentJSON<{items: unknown[]}>("GET", path + "/credential-profiles", undefined, request) : undefined;
+      if (include_credential_profiles && !Array.isArray(profiles?.items)) return fail("Could not read the server's credential profiles.");
+      const mappings = include_credential_mappings
+        ? await ctx.api.agentJSON<{items: unknown[]}>("GET", path + "/credential-mappings", undefined, request) : undefined;
+      if (include_credential_mappings && !Array.isArray(mappings?.items)) return fail("Could not read the server's credential mappings.");
       return ok("Fetched MCP server.", {
-        server: await ctx.api.agentJSON("GET", `/api/mcp-tools/servers/${encodeURIComponent(server_id)}`),
+        server: await ctx.api.agentJSON("GET", path, undefined, request),
+        ...(profiles && {credential_profiles: profiles.items}),
+        ...(mappings && {credential_mappings: mappings.items}),
       });
     } catch (e) { return fail(String(e)); }
   });

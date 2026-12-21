@@ -73,7 +73,7 @@ export function validateFileWorkflowOptions(opts) {
         }
     }
     if (opts.agent_id?.trim() && opts.filter_contains?.trim()) {
-        problems.push("use either agent_id or filter_contains (a rule has one substring filter)");
+        problems.push("use either agent_id or filter_contains");
     }
     for (const [index, step] of (opts.steps ?? []).entries()) {
         if (!step.tool_name?.trim())
@@ -134,8 +134,10 @@ export function buildFileWorkflows(opts) {
             dedupe_window_seconds: 0,
             cooldown_seconds: 0,
         };
-        if (filter)
+        if (filter) {
+            rule.filter_mode = opts.agent_id?.trim() ? "origin_agent_id" : "text";
             rule.filter_contains = filter;
+        }
         return {
             name: `${baseName}: ${suffix}`,
             description: opts.description?.trim() || `Handles ${event} for uploaded files.`,

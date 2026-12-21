@@ -5,7 +5,7 @@ import {
   MCP_TOOLS_PAGE_LIMIT,
   appendClampedLimit,
   clampCatalogLimit,
-  listAllMcpToolNames,
+  readMcpCatalog,
   type McpToolsPage,
 } from "./catalogLimits.js";
 
@@ -28,19 +28,19 @@ test("appendClampedLimit writes at most 200 and skips empty values", () => {
   assert.equal(params.get("limit"), "200");
 });
 
-test("listAllMcpToolNames pages at limit=200 and never requests more", async () => {
+test("readMcpCatalog pages at limit=200 and never requests more", async () => {
   const seen: string[] = [];
   const pages: Record<string, McpToolsPage> = {
     "/api/mcp-tools?limit=200&offset=0": {
       items: [{ name: "tool-a" }, { name: "tool-b" }],
-      pagination: { has_more: true, next_offset: 200 },
+      pagination: { has_more: true, next_offset: 2 },
     },
-    "/api/mcp-tools?limit=200&offset=200": {
+    "/api/mcp-tools?limit=200&offset=2": {
       items: [{ name: "tool-c" }],
       pagination: { has_more: false, next_offset: 201 },
     },
   };
-  const names = await listAllMcpToolNames(async (path) => {
+  const { names, error } = await readMcpCatalog("tools", async (path) => {
     seen.push(path);
     const page = pages[path];
     assert.ok(page, `unexpected path ${path}`);
@@ -49,9 +49,10 @@ test("listAllMcpToolNames pages at limit=200 and never requests more", async () 
     assert.ok(limit <= CATALOG_LIST_LIMIT_MAX);
     return page;
   });
+  assert.equal(error, undefined);
   assert.deepEqual(names, ["tool-a", "tool-b", "tool-c"]);
   assert.deepEqual(seen, [
     "/api/mcp-tools?limit=200&offset=0",
-    "/api/mcp-tools?limit=200&offset=200",
+    "/api/mcp-tools?limit=200&offset=2",
   ]);
 });

@@ -1,14 +1,12 @@
+import { type RequestContext } from "../auth/context.js";
 import type { AuthClient } from "../auth/oidc.js";
 import type { Config } from "../config.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 export type ApiRequestOpts = {
+    retryStaleSocket?: boolean;
     timeoutMs?: number;
     headers?: Record<string, string>;
-    expectedContext?: {
-        subject: string;
-        tenant: string;
-        profile: string;
-        origin: string;
-    };
+    expectedContext?: RequestContext;
     onResponse?: (response: Response) => void;
 };
 export type ApiFormFile = {
@@ -29,6 +27,17 @@ export declare class ApiContextChangedError extends Error {
 export declare class ApiHttpError extends Error {
     readonly status: number;
     readonly code?: string;
+    readonly release?: {
+        run_id: string;
+        deployment_id: string;
+        commit: string;
+        operation_id?: string;
+    };
+    readonly observedArtifact?: unknown;
+    readonly currentMappings?: unknown[];
+    readonly currentRevision?: number;
+    readonly currentPublishedVersion?: number;
+    readonly currentMapping?: unknown;
     readonly details: string[];
     readonly files: string[];
     constructor(message: string, status: number, payload?: unknown);
@@ -36,13 +45,24 @@ export declare class ApiHttpError extends Error {
 export declare class ApiClient {
     readonly cfg: Config;
     private readonly auth;
-    constructor(cfg: Config, auth: AuthClient);
+    private readonly pinnedContext?;
+    constructor(cfg: Config, auth: AuthClient, pinnedContext?: RequestContext | undefined);
     agentJSON<T = unknown>(method: string, path: string, body?: unknown, opts?: ApiRequestOpts): Promise<T>;
+    connectAgentMCP(opts: ApiRequestOpts, signal?: AbortSignal): Promise<Client>;
     apiJSON<T = unknown>(method: string, path: string, body?: unknown, opts?: ApiRequestOpts): Promise<T>;
     controlPlaneJSON<T = unknown>(method: string, path: string, body?: unknown, opts?: ApiRequestOpts): Promise<T>;
     approvalJSON<T = unknown>(method: string, path: string, body?: unknown, opts?: ApiRequestOpts): Promise<T>;
     /** Product docs are public. No bearer token or tenant header. */
-    docsJSON<T = unknown>(method: string, path: string, opts?: ApiRequestOpts): Promise<T>;
+    docsJSON<T = unknown>(method: string, path: string, opts?: ApiRequestOpts & {
+        expectedDocsEndpoint?: string;
+    }): Promise<T>;
+    apiText(path: string, maxBytes: number, opts?: ApiRequestOpts): Promise<{
+        text: string;
+        truncated: boolean;
+    }>;
+    apiBytes(path: string, maxBytes: number, opts?: ApiRequestOpts): Promise<Buffer>;
+    agentBytes(path: string, maxBytes: number, opts?: ApiRequestOpts): Promise<Buffer>;
+    private readBytes;
     apiForm<T = unknown>(method: string, path: string, fields: Record<string, string>, file: ApiFormFile, opts?: ApiRequestOpts): Promise<T>;
     private authHeaders;
     private doPublicJSON;

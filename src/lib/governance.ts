@@ -12,9 +12,9 @@ import { join } from "node:path";
 import type { Ctx } from "../tools/ctx.js";
 
 const id = z.string().trim().min(1).max(200);
-const object = z.record(z.unknown());
+const object = z.record(z.string(), z.unknown());
 const channel = z.enum(["chat", "ambient", "desktop", "email"]);
-const defaults = z.record(channel, object);
+const defaults = z.partialRecord(channel, object);
 const policyFields = {
   name: id.optional(),
   description: z.string().max(10000).optional(),

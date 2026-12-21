@@ -1,12 +1,8 @@
-import type { BridgeClient } from "../config.js";
+import { type BridgeClient } from "../config.js";
+import { type PluginContract } from "../pluginContract.cjs";
 import { type InstallHealthCheck } from "../lib/pluginInstall.js";
+export type { PluginContract } from "../pluginContract.cjs";
 export declare const PLUGIN_CLIENTS: BridgeClient[];
-export type PluginContract = {
-    contractVersion: number;
-    bridgeVersion: string;
-    mcpPackage: string;
-    pluginVersions: Record<string, string>;
-};
 export declare function loadPluginContract(): Promise<PluginContract>;
 export declare function nativeUpdateInstruction(client: BridgeClient): string;
 export declare function pluginCatalog(): Promise<{

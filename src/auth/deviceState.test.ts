@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AuthClient, DeviceLoginError } from "./oidc.js";
-import { DeviceStateStore, withAuthLock } from "./deviceState.js";
+import { DeviceStateStore } from "./deviceState.js";
 import { SessionStore } from "./store.js";
 import { clientDescriptor, type Config } from "../config.js";
 
@@ -62,10 +63,10 @@ async function fixture() {
     auth.minPollSec = 0; auths.push(auth); return auth; };
   const states = new DeviceStateStore(store, authority, cfg.oidcClientId);
   return { home, calls, authority, cfg, store, states, client, close: async () => {
-    for (const auth of auths) auth.stopDevicePolling();
+    const stopped = Promise.all(auths.map(auth => auth.stopDevicePolling()));
     calls.hold?.();
     server.closeAllConnections(); await new Promise<void>((r) => server.close(() => r()));
-    await withAuthLock(store, async () => {});
+    await stopped;
     await rm(home, { recursive: true, force: true });
   } };
 }
@@ -97,12 +98,26 @@ test("simultaneous clients start exactly one attempt and coordinate token pollin
   } finally { await f.close(); }
 });
 
+test("stopping an in-flight device poll waits for its filesystem lock to be released", async () => {
+  const f = await fixture();
+  const auth = f.client();
+  try {
+    f.calls.holdNext = true;
+    await auth.deviceLogin();
+    await eventually(async () => Boolean(f.calls.hold));
+    await auth.stopDevicePolling();
+    assert.equal(existsSync(join(f.home, "auth-state.lock")), false);
+  } finally {
+    await f.close();
+  }
+});
+
 async function child(f: Awaited<ReturnType<typeof fixture>>, wait: boolean) {
   const source = `import {AuthClient} from ${JSON.stringify(new URL("./oidc.ts", import.meta.url).href)};
 import {SessionStore} from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
 const cfg=JSON.parse(process.env.AUTH_CONFIG);
 const auth=new AuthClient(cfg,SessionStore.forProfile(cfg.stateHome,cfg.activeProfileId));auth.minPollSec=0;
-console.log(JSON.stringify(await auth.deviceLogin({wait:${wait},timeout_ms:4000})));auth.stopDevicePolling();`;
+console.log(JSON.stringify(await auth.deviceLogin({wait:${wait},timeout_ms:4000})));await auth.stopDevicePolling();`;
   const cp = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
     env: { ...process.env, AUTH_CONFIG: JSON.stringify(f.cfg) }, stdio: ["ignore", "pipe", "pipe"],
   });
@@ -127,7 +142,7 @@ test("separate processes reuse a pending code after its creator exits", async ()
 test("startup resumes a persisted attempt and recovers an abandoned filesystem lock", async () => {
   const f = await fixture(); const first = f.client();
   try {
-    await first.deviceLogin(); first.stopDevicePolling();
+    await first.deviceLogin(); await first.stopDevicePolling();
     const lock = join(f.store.stateHome, "auth-state.lock"); await mkdir(lock);
     const old = new Date(Date.now() - 60_000); await utimes(lock, old, old);
     f.calls.approved = true;
@@ -179,7 +194,7 @@ for (const outcome of ["access_denied", "expired_token", "invalid_client"]) {
 test("local expiry reports terminal status without silently replacing the code", async () => {
   const f = await fixture(); const auth = f.client();
   try {
-    await auth.deviceLogin(); auth.stopDevicePolling();
+    await auth.deviceLogin(); await auth.stopDevicePolling();
     const state = (await f.states.load())!; state.expires_at = Date.now() - 1; await f.states.save(state);
     assert.equal((await auth.deviceLoginStatus())?.code, "expired_token");
     await assert.rejects(auth.deviceLogin(), (e: unknown) => e instanceof DeviceLoginError && e.code === "expired_token");
@@ -239,7 +254,7 @@ test("state is isolated between users, profiles, issuers and clients", async () 
 test("corrupt state fails clearly without starting another authorization", async () => {
   const f = await fixture(); const auth = f.client();
   try {
-    await auth.deviceLogin(); auth.stopDevicePolling(); await writeFile(f.states.path, "broken");
+    await auth.deviceLogin(); await auth.stopDevicePolling(); await writeFile(f.states.path, "broken");
     await assert.rejects(auth.deviceLogin(), /Cannot read authentication state/); assert.equal(f.calls.starts, 1);
   } finally { await f.close(); }
 });
@@ -256,7 +271,7 @@ test("restart never replaces a live pending code", async () => {
 test("a lost ownership guard rejects atomic state/session commits and removes temporary secrets", async () => {
   const f = await fixture(); const auth = f.client();
   try {
-    await auth.deviceLogin(); auth.stopDevicePolling();
+    await auth.deviceLogin(); await auth.stopDevicePolling();
     const before = await readFile(f.states.path, "utf8");
     const lost = () => { throw new Error("ownership lost"); };
     const state = (await f.states.load())!;

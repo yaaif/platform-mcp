@@ -1,4 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import lockfile from "proper-lockfile";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 export class TelemetryStore {
     stateHome;
@@ -23,25 +25,61 @@ export class TelemetryStore {
             throw err;
         }
     }
-    async save(state) {
+    async withWriteLock(run) {
         await mkdir(this.stateHome, { recursive: true, mode: 0o700 });
+        let lockError;
+        const release = await lockfile.lock(this.path, {
+            realpath: false, stale: 30_000,
+            retries: { retries: 120, minTimeout: 5, maxTimeout: 100, factor: 1.3, randomize: true },
+            onCompromised: error => { lockError = error; },
+        });
+        try {
+            return await run(() => { if (lockError)
+                throw lockError; });
+        }
+        finally {
+            await release();
+        }
+    }
+    async write(state, checkLock) {
         const next = { ...state, updated_at: new Date().toISOString() };
-        const tmp = `${this.path}.tmp`;
-        await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-        await rename(tmp, this.path);
+        const tmp = `${this.path}.${randomUUID()}.tmp`;
+        try {
+            await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600, flag: "wx" });
+            checkLock();
+            await rename(tmp, this.path);
+        }
+        finally {
+            await rm(tmp, { force: true });
+        }
+    }
+    async save(state) {
+        await this.withWriteLock(check => this.write(state, check));
     }
     async setEnabled(enabled) {
-        const cur = await this.load();
-        cur.enabled = enabled;
-        await this.save(cur);
-        return cur;
+        return this.withWriteLock(async (check) => {
+            const state = await this.load();
+            state.enabled = enabled;
+            await this.write(state, check);
+            return state;
+        });
     }
     async increment(name, by = 1) {
-        const cur = await this.load();
-        if (!cur.enabled)
-            return;
-        cur.counters[name] = (cur.counters[name] ?? 0) + by;
-        await this.save(cur);
+        try {
+            // Keep disabled clients from creating a state directory or lock on tool calls.
+            if (!(await this.load()).enabled)
+                return;
+            await this.withWriteLock(async (check) => {
+                const state = await this.load();
+                if (!state.enabled)
+                    return;
+                state.counters[name] = (state.counters[name] ?? 0) + by;
+                await this.write(state, check);
+            });
+        }
+        catch {
+            // Tool handlers submit optional counters in the background.
+        }
     }
 }
 /** Redact secrets from objects before logging or returning diagnostics. */

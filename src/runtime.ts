@@ -7,7 +7,7 @@ import { installTlsDispatcher } from "./client/tls.js";
 import { loadConfig, type ClientDescriptor } from "./config.js";
 import { PlanExecutionStore } from "./lib/planExecution.js";
 import { TelemetryStore } from "./lib/telemetry.js";
-import { applyActiveProfile, applyProfileToConfig, inferProfileId, lockedProfileFromConfig, ProfileStore } from "./platform/profiles.js";
+import { applyActiveProfile, applyProfileToConfig, inferProfileId, lockedProfileFromConfig, PlatformLockedError, ProfileStore } from "./platform/profiles.js";
 import { adoptIssuerSession } from "./platform/lockSession.js";
 import { registerAllTools } from "./tools/register.js";
 import type { Ctx } from "./tools/ctx.js";
@@ -20,11 +20,15 @@ export type Runtime = Ctx & {
 export async function createRuntime(client: ClientDescriptor, profileId?: string): Promise<Runtime> {
   const cfg = loadConfig(client);
   const profiles = new ProfileStore(cfg.stateHome, cfg.client.oidcClientId);
+  const locked = cfg.platformLocked ? lockedProfileFromConfig(cfg) : undefined;
+  if (locked && profileId !== undefined && profileId.trim().toLowerCase() !== locked.id) {
+    throw new PlatformLockedError(locked, profileId);
+  }
   await profiles.ensureHome();
-  if (cfg.platformLocked) {
+  if (locked) {
     // The installation's environment decides the platform, not a profile an
     // agent saved or activated in an earlier session.
-    applyProfileToConfig(cfg, await profiles.lock(lockedProfileFromConfig(cfg)));
+    applyProfileToConfig(cfg, await profiles.lock(locked));
   } else if (profileId) {
     const profile = await profiles.get(profileId);
     if (!profile) throw new Error(`unknown profile: ${profileId}`);

@@ -16,7 +16,9 @@ for (const bundle of ["yaaif-platform-mcp.mjs", "yaaif-cursor-mcp.mjs"]) {
     skip: process.env.YAAIF_BUNDLE_SMOKE !== "1",
   }, async () => {
     let starts = 0;
+    const catalogRequests: string[] = [];
     const server = http.createServer((req, res) => {
+      if (req.url?.includes("/api/")) catalogRequests.push(req.url);
       req.resume(); req.on("end", () => {
         res.setHeader("content-type", "application/json");
         if (req.url?.endsWith("/auth/device")) {
@@ -40,6 +42,15 @@ for (const bundle of ["yaaif-platform-mcp.mjs", "yaaif-cursor-mcp.mjs"]) {
     };
     try {
       const firstClient = await connect();
+      for (const dry_run of [true, false]) {
+        for (const [source_profile_id, destination_profile_id] of [["other", "bundle-test"], ["bundle-test", "other"]]) {
+          const result = await firstClient.callTool({ name: "yaaif_migration", arguments: {action:"skill_copy",
+            arguments: {source_profile_id, destination_profile_id, skill_id:"demo", new_skill_id:"copy", dry_run, confirm:!dry_run, ...(!dry_run && {expected_review: {files: "0".repeat(64)}})}} });
+          assert.equal(result.isError,true);
+          assert.match(JSON.stringify(result.content), /profile bundle-test.*'other' cannot be used/);
+        }
+      }
+      assert.deepEqual(catalogRequests, []);
       const first = await firstClient.callTool({ name: "yaaif_login_device", arguments: {} });
       assert.equal(first.isError, undefined); assert.equal(first.structuredContent?.status, "pending");
       await firstClient.close();

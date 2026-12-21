@@ -1,72 +1,125 @@
+import { randomUUID } from "node:crypto";
+import { registerCheckedTool } from "./toolRegistry.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { Ctx } from "./ctx.js";
+import { ApiContextChangedError, ApiHttpError, type ApiRequestOpts } from "../client/http.js";
+import { pinnedRequestOptions, reviewedScope, reviewedScopeSchema, type Ctx } from "./ctx.js";
+import { clientToolCall } from "./opencodeRouters.js";
 import { fail, ok } from "./helpers.js";
 import { appendClampedLimit } from "../lib/catalogLimits.js";
-import {
-  deploymentLogsPath,
-  deploymentToUpdateBody,
-  normalizeTransportType,
-  resolveDeploymentMethod,
-  type ClientSecretHeaderMapping,
-  type DeploymentRecord,
-  type DeploymentSettings,
-  type SecretEnvMapping,
-} from "../lib/mcpDeployments.js";
+import { deploymentLogsPath, observesCurrentResource, registrationAttemptState, registrationState, type DeploymentRecord } from "../lib/mcpDeployments.js";
+import { optionalScenarioSlot, validateScenarioSlot } from "./scenarioBinding.js";
 
-const secretEnvSchema = z.array(
-  z.object({
-    env_name: z.string(),
-    credential_id: z.string(),
-    credential_key: z.string().optional(),
-  }),
-);
+const credentialKey = z.string().optional().transform(value => value || "api_key");
+const deploymentFields = {
+  image_pull_policy: z.enum(["Always", "IfNotPresent", "Never"]).optional(),
+  container_port: z.number().int().min(1).max(65535).optional(),
+  mcp_path: z.string().optional(),
+  health_path: z.string().max(512).optional(),
+  transport_type: z.enum(["STREAMABLE_HTTP", "SSE"]).optional(),
+  exposure: z.object({
+    type: z.enum(["ClusterIP", "NodePort"]).optional(),
+    node_port: z.union([z.literal(0), z.number().int().min(30000).max(32767)]).optional(),
+    host: z.string().optional(),
+  }).strict().optional(),
+  volume_mounts: z.array(z.object({
+    claim_name: z.string().min(1), mount_path: z.string().min(1), sub_path: z.string().optional(),
+  }).strict()).max(1).optional(),
+  run_as_root: z.boolean().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  secret_env: z.array(z.object({ env_name: z.string(), credential_id: z.string(), credential_key: credentialKey })).optional(),
+  client_secret_headers: z.array(z.object({ header_name: z.string(), credential_id: z.string(), credential_key: credentialKey })).optional(),
+  auto_register: z.boolean().optional(),
+  auto_import_tools: z.boolean().optional(),
+  registry_credential_id: z.string().optional(),
+  source_git_remote_url: z.string().optional(),
+  source_git_credential_id: z.string().optional(),
+};
 
-const clientSecretHeadersSchema = z.array(
-  z.object({
-    header_name: z.string(),
-    credential_id: z.string(),
-    credential_key: z.string().optional(),
-  }),
-);
+type ScenarioSlot = { spec_id: string; slot_key: string; spec_version: number };
 
-function mapSecretEnv(
-  items: Array<{ env_name: string; credential_id: string; credential_key?: string }> | undefined,
-): SecretEnvMapping[] {
-  return (items ?? []).map((item) => ({
-    env_name: item.env_name,
-    credential_id: item.credential_id,
-    credential_key: item.credential_key || "api_key",
-  }));
+function bindDeployment(ctx: Ctx, slot: ScenarioSlot, serverId: string, name: string, request: ApiRequestOpts) {
+  return ctx.api.agentJSON("POST", `/api/agent-specs/${encodeURIComponent(slot.spec_id)}/bindings`, {
+    expected_version: slot.spec_version, slot_key: slot.slot_key, kind: "mcp_server",
+    entity_id: serverId, entity_name: name, source: "cursor_plugin",
+  }, {...request, retryStaleSocket: false});
 }
 
-function mapClientSecretHeaders(
-  items:
-    | Array<{ header_name: string; credential_id: string; credential_key?: string }>
-    | undefined,
-): ClientSecretHeaderMapping[] {
-  return (items ?? []).map((item) => ({
-    header_name: item.header_name,
-    credential_id: item.credential_id,
-    credential_key: item.credential_key || "api_key",
-  }));
+function deploymentCall(ctx: Ctx, action: string, args: Record<string, unknown>) {
+  return clientToolCall(ctx.cfg.client.id, `yaaif_mcp_deployment_${action}`, args);
 }
 
-async function fetchSettings(ctx: Ctx): Promise<DeploymentSettings | null> {
-  try {
-    return await ctx.api.apiJSON<DeploymentSettings>("GET", "/api/deployment-settings");
-  } catch {
-    return null;
+function deploymentFollowUps(ctx: Ctx, deploymentId: string | undefined, actions: string[], expected_scope?: ReturnType<typeof reviewedScope>, definitionRevision?: string) {
+  if (!deploymentId) return { next_steps: ["Look up the created deployment ID before continuing."] };
+  const rollout = (action: string) => action === "deploy" || action === "redeploy";
+  const available = definitionRevision ? actions : actions.filter(action => !rollout(action));
+  if (!available.length) available.push("status");
+  return {
+    next_steps: available.map(action => ctx.cfg.client.id === "opencode"
+      ? `Call yaaif_deployments with action=${action}.`
+      : `Call yaaif_mcp_deployment_${action}.`),
+    next_calls: available.map(action => deploymentCall(ctx, action, {deployment_id: deploymentId,
+      ...(expected_scope && {expected_scope}), ...(rollout(action) && {expected_definition_revision: definitionRevision})})),
+  };
+}
+
+function incompleteBinding(
+  ctx: Ctx, completed: "create" | "register", deployment: DeploymentRecord,
+  slot: ScenarioSlot, error: unknown, expected_scope: ReturnType<typeof reviewedScope>, registration_operation_id?: string,
+) {
+  const serverId = deployment.external_mcp_server_id;
+  return fail(`Deployment ${completed} succeeded. Scenario binding did not finish: ${String(error)}`, {
+    completed_step: completed,
+    failed_step: "scenario_binding",
+    deployment_id: deployment.id,
+    external_mcp_server_id: serverId,
+    spec_id: slot.spec_id,
+    slot_key: slot.slot_key,
+    attempted_spec_version: slot.spec_version, expected_scope,
+    ...(serverId && deployment.id ? {
+      next_calls: [{ name: "yaaif_agent_spec_get", arguments: { spec_id: slot.spec_id, expected_scope } }],
+      retry_binding: deploymentCall(ctx, "bind_scenario", {
+        deployment_id: deployment.id, server_id: serverId, spec_id: slot.spec_id, slot_key: slot.slot_key, expected_scope,
+        ...(registration_operation_id && {registration_operation_id}),
+      }),
+      hint: "Read the current Scenario and check the slot. If the binding is still needed, fill in spec_version from the refreshed Scenario before submitting retry_binding.",
+    } : {
+      deployment,
+      ...deploymentFollowUps(ctx, deployment.id, ["status"], expected_scope),
+      hint: "Check deployment status for the registered server ID before binding the Scenario.",
+    }),
+  });
+}
+
+const operationId = z.uuid().toLowerCase();
+const definitionRevision = z.iso.datetime({offset: true});
+const deploymentAttempt = z.object({action: z.enum(["deploy", "register", "redeploy"]), operation_id: operationId}).strict();
+
+export function deploymentAttemptCheck(ctx: Ctx, deployment_id: string, expected_scope: ReturnType<typeof reviewedScope>, attempt: z.infer<typeof deploymentAttempt>) {
+  return deploymentCall(ctx, "status", {deployment_id, expected_scope, attempt});
+}
+
+function deploymentRequestFailure(ctx: Ctx, action: z.infer<typeof deploymentAttempt>["action"], deploymentId: string, error: unknown, operation_id: string, check: ReturnType<typeof deploymentAttemptCheck>, scope: ReturnType<typeof reviewedScope>, scenario_binding?: object | "") {
+  if (error instanceof ApiHttpError && error.code === "deployment_definition_changed") {
+    return fail("The deployment definition changed. Review its current status before requesting another rollout.", {
+      code: error.code, outcome: "rejected", deployment_id: deploymentId, operation_id,
+      next_calls: [deploymentCall(ctx, "status", {deployment_id: deploymentId, expected_scope: scope})],
+    });
   }
+  if (error instanceof ApiContextChangedError || (error instanceof ApiHttpError && error.status < 500 && error.status !== 408)) return fail(String(error));
+  return fail(`The ${action} outcome is unknown. Check deployment status before retrying.`, {
+    outcome: "unknown", action, deployment_id: deploymentId, operation_id, next_calls: [check],
+    ...(scenario_binding && {scenario_binding}),
+  });
 }
 
 /**
- * MCP deployment lifecycle + settings preflight for docker_compose and kubernetes_gitops.
+ * MCPServer deployment lifecycle and runtime inspection.
  */
 export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
   server.registerTool("yaaif_deployment_settings_get", {
     description:
-      "Read tenant deployment-service settings (default method, compose/k8s/gitops knobs). Read-only — configure GitOps/kube in Admin UI.",
+      "Read tenant deployment-service settings and Kubernetes policy.",
     inputSchema: {},
   }, async () => {
     try {
@@ -80,7 +133,7 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
 
   server.registerTool("yaaif_deployment_settings_status", {
     description:
-      "Preflight deployment-service health (docker / kubernetes / gitops / agent / api-server). Call before kubernetes_gitops deploy; require gitops healthy.",
+      "Preflight deployment-service database, Kubernetes controller, and upstream API health.",
     inputSchema: {},
   }, async () => {
     try {
@@ -92,203 +145,157 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
     }
   });
 
-  server.registerTool("yaaif_mcp_deployment_create", {
+  server.registerTool("yaaif_mcp_deployment_create_status", {
+    description: "Check the original deployment draft creation by operation ID.",
+    inputSchema: {operation_id: operationId, expected_scope: reviewedScopeSchema.optional()},
+  }, async ({operation_id, expected_scope}) => {
+    try {
+      const request = await pinnedRequestOptions(ctx, expected_scope);
+      const receipt = await ctx.api.apiJSON<{operation_id: string; deployment_id: string; draft_state: string; definition_revision?: string}>(
+        "GET", `/api/mcp-deployments/creation-operations/${operation_id}`, undefined, request);
+      if (receipt?.operation_id !== operation_id || !receipt.deployment_id || !["draft", "changed", "missing"].includes(receipt.draft_state)) {
+        return fail("The deployment draft receipt does not match the requested operation.", {operation_id, outcome: "unknown"});
+      }
+      const scope = reviewedScope(request.expectedContext);
+      return ok("Found the deployment draft creation receipt.", {...receipt, outcome: "recorded", expected_scope: scope,
+        ...(receipt.draft_state === "draft" && receipt.definition_revision && {
+          deploy_call: deploymentCall(ctx, "deploy", {deployment_id: receipt.deployment_id, expected_scope: scope,
+            expected_definition_revision: receipt.definition_revision})})});
+    } catch (error) {
+      const unrecorded = error instanceof ApiHttpError && error.status === 404 && /deployment creation operation/i.test(error.message);
+      return fail(unrecorded ? "No deployment draft receipt was recorded. The create outcome is unconfirmed." : String(error),
+        {operation_id, outcome: "unknown", ...(unrecorded && {receipt_state: "not_recorded"})});
+    }
+  });
+
+  registerCheckedTool(server, "yaaif_mcp_deployment_create", {
     description:
-      "Create an MCP deployment (docker_compose or kubernetes_gitops). transport_type must be STREAMABLE_HTTP or SSE. For k8s prefer endpoint_mode=docker_name (auto Service DNS); use custom + endpoint_host only when needed. Prefer API key secret_env over platform S2S.",
+      "Create a draft MCPServer deployment from an existing image. Use STREAMABLE_HTTP or SSE.",
     inputSchema: {
       name: z.string(),
       image: z.string(),
-      deployment_method: z.enum(["docker_compose", "kubernetes_gitops"]).optional(),
-      container_port: z.number().optional(),
-      mcp_path: z.string().optional(),
-      endpoint_mode: z.enum(["docker_name", "localhost", "custom"]).optional(),
-      endpoint_host: z.string().optional(),
-      transport_type: z.enum(["STREAMABLE_HTTP", "SSE"]).optional(),
-      env: z.record(z.string()).optional(),
-      secret_env: secretEnvSchema.optional(),
-      client_secret_headers: clientSecretHeadersSchema.optional(),
-      auto_register: z.boolean().optional(),
-      auto_import_tools: z.boolean().optional(),
-      registry_credential_id: z.string().optional(),
-      source_git_remote_url: z.string().optional().describe("Optional https git remote for this MCP server's source. Not required."),
-      source_git_credential_id: z.string().optional().describe("Optional credential id of a git-pat or skill-repo-git credential. The token is not returned."),
-	  spec_id: z.string().optional(),
-	  slot_key: z.string().optional(),
-	  spec_version: z.number().int().positive().optional(),
+      operation_id: operationId.optional(),
+      expected_scope: reviewedScopeSchema.optional(),
+      ...deploymentFields,
+      ...optionalScenarioSlot,
     },
-  }, async (args) => {
+  }, args => validateScenarioSlot(args, true), async ({ spec_id, slot_key, spec_version, operation_id = randomUUID(), expected_scope, ...body }) => {
+    let request: Awaited<ReturnType<typeof pinnedRequestOptions>>;
+    try { request = await pinnedRequestOptions(ctx, expected_scope); }
+    catch (error) { return fail(String(error)); }
+    const scope = reviewedScope(request.expectedContext);
+    const check = deploymentCall(ctx, "create_status", {operation_id, expected_scope: scope});
+    let deployment: DeploymentRecord;
     try {
-      const settings = args.deployment_method ? null : await fetchSettings(ctx);
-      const method = resolveDeploymentMethod(args.deployment_method, settings);
-      const body: Record<string, unknown> = {
-        name: args.name,
-        image: args.image,
-        deployment_method: method,
-        container_port: args.container_port ?? 8080,
-        mcp_path: args.mcp_path || "/mcp",
-        endpoint_mode: args.endpoint_mode || "docker_name",
-        transport_type: normalizeTransportType(args.transport_type),
-        env: args.env ?? {},
-        secret_env: mapSecretEnv(args.secret_env),
-        client_secret_headers: mapClientSecretHeaders(args.client_secret_headers),
-        auto_register: args.auto_register ?? true,
-        auto_import_tools: args.auto_import_tools ?? true,
-      };
-      if (args.endpoint_host) body.endpoint_host = args.endpoint_host;
-      if (args.registry_credential_id) body.registry_credential_id = args.registry_credential_id;
-      if (args.source_git_remote_url) body.source_git_remote_url = args.source_git_remote_url;
-      if (args.source_git_credential_id) body.source_git_credential_id = args.source_git_credential_id;
-      const deployment = await ctx.api.apiJSON<DeploymentRecord>("POST", "/api/mcp-deployments", body);
-	  let scenario_binding: unknown;
-	  if (args.spec_id && args.slot_key && args.spec_version && deployment.external_mcp_server_id) {
-		scenario_binding = await ctx.api.agentJSON("POST", `/api/agent-specs/${encodeURIComponent(args.spec_id)}/bindings`, {
-		  expected_version: args.spec_version,
-		  slot_key: args.slot_key,
-		  kind: "mcp_server",
-		  entity_id: deployment.external_mcp_server_id,
-		  entity_name: args.name,
-		  source: "cursor_plugin",
-		});
-	  } else if (args.spec_id && args.slot_key) {
-		scenario_binding = {
-		  pending: true, spec_id: args.spec_id, slot_key: args.slot_key, spec_version: args.spec_version,
-		  reason: "Pass this Scenario context to yaaif_mcp_deployment_register after the MCP server is registered.",
-		};
-	  }
-	  return ok(`Created MCP deployment ${args.name} (${method}).`, {
-        deployment,
-		...(scenario_binding ? { scenario_binding } : {}),
-        deployment_method: method,
-        next_steps:
-          method === "kubernetes_gitops"
-            ? [
-                "Confirm yaaif_deployment_settings_status gitops is healthy",
-                "yaaif_mcp_deployment_deploy then poll status + yaaif_mcp_deployment_k8s_status",
-                "yaaif_mcp_deployment_logs (routes to /k8s/logs)",
-              ]
-            : [
-                "yaaif_mcp_deployment_deploy then poll status",
-                "yaaif_mcp_deployment_logs",
-                "yaaif_mcp_deployment_register if needed",
-              ],
+      deployment = await ctx.api.apiJSON<DeploymentRecord>("POST", "/api/mcp-deployments", {...body, operation_id},
+        {...request, retryStaleSocket: false});
+      if (!deployment?.id) throw new Error("The create response did not identify the deployment draft.");
+    } catch (error) {
+      if (error instanceof ApiContextChangedError || (error instanceof ApiHttpError &&
+          (error.code === "deployment_creation_definition_mismatch" || (error.status < 500 && ![408, 409].includes(error.status))))) {
+        return fail(String(error));
+      }
+      return fail("The deployment draft creation is unconfirmed. Check the original operation before retrying.", {
+        operation_id, outcome: "unknown", expected_scope: scope, next_calls: [check],
+        ...(spec_id && {scenario_binding: {pending: true, spec_id, slot_key, spec_version, expected_scope: scope}}),
       });
-    } catch (e) {
-      return fail(String(e));
     }
+    let scenario_binding: unknown;
+    if (spec_id && slot_key) {
+      if (spec_version && deployment.external_mcp_server_id && registrationState(deployment) === "registered") {
+        const slot = { spec_id, slot_key, spec_version };
+        try {
+          scenario_binding = await bindDeployment(ctx, slot, deployment.external_mcp_server_id, body.name, request);
+        } catch (error) {
+          return incompleteBinding(ctx, "create", deployment, slot, error, scope);
+        }
+      } else {
+        scenario_binding = {
+          pending: true, spec_id, slot_key, spec_version, expected_scope,
+          reason: "Pass this Scenario context when registering the deployment.",
+        };
+      }
+    }
+    return ok(`Created Kubernetes MCPServer deployment ${body.name}.`, {
+      deployment, operation_id,
+      creation_status_call: check,
+      ...(scenario_binding ? { scenario_binding } : {}),
+      ...deploymentFollowUps(ctx, deployment.id, ["deploy", "status", "k8s_status", "logs"], scope, deployment.definition_revision),
+    });
   });
 
-  server.registerTool("yaaif_mcp_deployment_update", {
+  registerCheckedTool(server, "yaaif_mcp_deployment_update", {
     description:
-      "Update an MCP deployment (image/env/secret_env/endpoint/…). GETs current record, merges patches, PUTs. Call yaaif_mcp_deployment_redeploy afterward for rollout.",
+      "Update the supplied Kubernetes MCPServer fields. Use the returned redeploy call for rollout.",
     inputSchema: {
       deployment_id: z.string(),
-      name: z.string().optional(),
-      image: z.string().optional(),
-      deployment_method: z.enum(["docker_compose", "kubernetes_gitops"]).optional(),
-      container_port: z.number().optional(),
-      mcp_path: z.string().optional(),
-      endpoint_mode: z.enum(["docker_name", "localhost", "custom"]).optional(),
-      endpoint_host: z.string().optional(),
-      clear_endpoint_host: z.boolean().optional(),
-      transport_type: z.enum(["STREAMABLE_HTTP", "SSE"]).optional(),
-      env: z.record(z.string()).optional(),
-      secret_env: secretEnvSchema.optional(),
-      client_secret_headers: clientSecretHeadersSchema.optional(),
-      auto_register: z.boolean().optional(),
-      auto_import_tools: z.boolean().optional(),
-      registry_credential_id: z.string().optional(),
+      expected_scope: reviewedScopeSchema.optional(),
+      name: z.string().min(1).optional(),
+      image: z.string().min(1).optional(),
+      ...deploymentFields,
       clear_registry_credential_id: z.boolean().optional(),
-      source_git_remote_url: z.string().optional().describe("Optional https git remote for this MCP server's source."),
       clear_source_git_remote_url: z.boolean().optional(),
-      source_git_credential_id: z.string().optional().describe("Credential id of a git-pat or skill-repo-git credential. Does not return the token."),
       clear_source_git_credential_id: z.boolean().optional(),
     },
-  }, async (args) => {
+  }, ({ deployment_id, expected_scope, clear_registry_credential_id, clear_source_git_remote_url, clear_source_git_credential_id, ...fields }) => {
+    if (clear_registry_credential_id && fields.registry_credential_id !== undefined) return "Choose either registry_credential_id or clear_registry_credential_id.";
+    if (clear_source_git_remote_url && fields.source_git_remote_url !== undefined) return "Choose either source_git_remote_url or clear_source_git_remote_url.";
+    if (clear_source_git_credential_id && fields.source_git_credential_id !== undefined) return "Choose either source_git_credential_id or clear_source_git_credential_id.";
+    if (!Object.keys(fields).length && !clear_registry_credential_id && !clear_source_git_remote_url && !clear_source_git_credential_id) {
+      return "Supply at least one deployment field to update.";
+    }
+  }, async ({ deployment_id, expected_scope, clear_registry_credential_id, clear_source_git_remote_url, clear_source_git_credential_id, ...body }) => {
     try {
+      const request = await pinnedRequestOptions(ctx, expected_scope);
+      if (clear_registry_credential_id) body.registry_credential_id = "";
+      if (clear_source_git_remote_url) body.source_git_remote_url = "";
+      if (clear_source_git_credential_id) body.source_git_credential_id = "";
       const deployment = await ctx.api.apiJSON<DeploymentRecord>(
-        "GET",
-        `/api/mcp-deployments/${encodeURIComponent(args.deployment_id)}`,
+        "PUT", `/api/mcp-deployments/${encodeURIComponent(deployment_id)}`, body, request,
       );
-      const overrides: import("../lib/mcpDeployments.js").DeploymentUpdateOverrides = {};
-      if (args.name !== undefined) overrides.name = args.name;
-      if (args.image !== undefined) overrides.image = args.image;
-      if (args.deployment_method !== undefined) overrides.deployment_method = args.deployment_method;
-      if (args.container_port !== undefined) overrides.container_port = args.container_port;
-      if (args.mcp_path !== undefined) overrides.mcp_path = args.mcp_path;
-      if (args.endpoint_mode !== undefined) overrides.endpoint_mode = args.endpoint_mode;
-      if (args.clear_endpoint_host) overrides.endpoint_host = null;
-      else if (args.endpoint_host !== undefined) overrides.endpoint_host = args.endpoint_host;
-      if (args.transport_type !== undefined) overrides.transport_type = args.transport_type;
-      if (args.env !== undefined) overrides.env = args.env;
-      if (args.secret_env !== undefined) overrides.secret_env = mapSecretEnv(args.secret_env);
-      if (args.client_secret_headers !== undefined) {
-        overrides.client_secret_headers = mapClientSecretHeaders(args.client_secret_headers);
-      }
-      if (args.auto_register !== undefined) overrides.auto_register = args.auto_register;
-      if (args.auto_import_tools !== undefined) overrides.auto_import_tools = args.auto_import_tools;
-      if (args.clear_registry_credential_id) overrides.registry_credential_id = null;
-      else if (args.registry_credential_id !== undefined) {
-        overrides.registry_credential_id = args.registry_credential_id;
-      }
-      if (args.clear_source_git_remote_url) overrides.source_git_remote_url = null;
-      else if (args.source_git_remote_url !== undefined) overrides.source_git_remote_url = args.source_git_remote_url;
-      if (args.clear_source_git_credential_id) overrides.source_git_credential_id = null;
-      else if (args.source_git_credential_id !== undefined) {
-        overrides.source_git_credential_id = args.source_git_credential_id;
-      }
-
-      const body = deploymentToUpdateBody(deployment, overrides);
       return ok("Updated MCP deployment.", {
-        deployment: await ctx.api.apiJSON(
-          "PUT",
-          `/api/mcp-deployments/${encodeURIComponent(args.deployment_id)}`,
-          body,
-        ),
-        next_steps: ["Call yaaif_mcp_deployment_redeploy (or deploy) to apply changes"],
+        deployment,
+        ...deploymentFollowUps(ctx, deployment_id, ["redeploy"], reviewedScope(request.expectedContext), deployment.definition_revision),
       });
     } catch (e) {
       return fail(String(e));
     }
   });
 
-  server.registerTool("yaaif_mcp_deployment_deploy", {
-    description:
-      "Deploy an MCP deployment by id (compose up, or GitOps overlay write/push for kubernetes_gitops).",
-    inputSchema: { deployment_id: z.string() },
-  }, async ({ deployment_id }) => {
-    try {
-      return ok("Deploy started/updated.", {
-        deployment: await ctx.api.apiJSON(
-          "POST",
-          `/api/mcp-deployments/${encodeURIComponent(deployment_id)}/deploy`,
-          {},
-        ),
-      });
-    } catch (e) {
-      return fail(String(e));
-    }
-  });
-
-  server.registerTool("yaaif_mcp_deployment_redeploy", {
-    description:
-      "Roll out an existing MCP deployment (compose recreate or k8s restart/GitOps sync). Use after update or secret_env bind.",
-    inputSchema: { deployment_id: z.string() },
-  }, async ({ deployment_id }) => {
-    try {
-      return ok("Redeploy started.", {
-        deployment: await ctx.api.apiJSON(
-          "POST",
-          `/api/mcp-deployments/${encodeURIComponent(deployment_id)}/redeploy`,
-          {},
-        ),
-      });
-    } catch (e) {
-      return fail(String(e));
-    }
-  });
+  for (const action of ["deploy", "redeploy"] as const) {
+    server.registerTool(`yaaif_mcp_deployment_${action}`, {
+      description: `Request ${action} for a YAAIF MCPServer and return a check for this exact attempt. Pass the reviewed definition revision from create, update, or status.`,
+      inputSchema: {deployment_id: z.string(), expected_scope: reviewedScopeSchema.optional(), operation_id: operationId.optional(),
+        expected_definition_revision: definitionRevision.optional()},
+    }, async ({deployment_id, expected_scope, operation_id = randomUUID(), expected_definition_revision}) => {
+      let request: Awaited<ReturnType<typeof pinnedRequestOptions>>;
+      const path = `/api/mcp-deployments/${encodeURIComponent(deployment_id)}`;
+      try {
+        request = await pinnedRequestOptions(ctx, expected_scope);
+        if (expected_definition_revision) {
+          // Older servers ignore unknown rollout fields. Require an advertised revision
+          // before dispatching a guarded request. The write itself checks under lock.
+          const deployment = await ctx.api.apiJSON<DeploymentRecord>("GET", path, undefined, request);
+          if (deployment?.id !== deployment_id || !deployment.definition_revision) {
+            return fail("The server does not provide a definition revision for this deployment.");
+          }
+        }
+      } catch (error) { return fail(String(error)); }
+      const scope = reviewedScope(request.expectedContext);
+      const check = deploymentAttemptCheck(ctx, deployment_id, scope, {action, operation_id});
+      try {
+        const deployment = await ctx.api.apiJSON<DeploymentRecord>("POST", path + "/" + action,
+          {operation_id, ...(expected_definition_revision && {expected_definition_revision})}, {...request, retryStaleSocket: false});
+        if (deployment?.id !== deployment_id) throw new Error("The rollout response did not identify the requested deployment.");
+        return ok(`Requested ${action}. Check the rollout for this attempt.`, {deployment, operation_id, next_calls: [check]});
+      } catch (error) {
+        return deploymentRequestFailure(ctx, action, deployment_id, error, operation_id, check, scope);
+      }
+    });
+  }
 
   server.registerTool("yaaif_mcp_deployment_stop", {
-    description: "Stop an MCP deployment (compose stop or k8s scale-down via GitOps).",
+    description: "Suspend the workload for a YAAIF MCPServer deployment.",
     inputSchema: { deployment_id: z.string() },
   }, async ({ deployment_id }) => {
     try {
@@ -310,14 +317,16 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
     inputSchema: {
       deployment_id: z.string(),
       cascade_agent: z.boolean().optional(),
+      expected_scope: reviewedScopeSchema.optional(),
     },
-  }, async ({ deployment_id, cascade_agent }) => {
+  }, async ({ deployment_id, cascade_agent, expected_scope }) => {
     const cascade = cascade_agent !== false;
     const params = new URLSearchParams({ cascade_agent: cascade ? "true" : "false" });
     try {
       await ctx.api.apiJSON(
         "DELETE",
-        `/api/mcp-deployments/${encodeURIComponent(deployment_id)}?${params}`,
+        `/api/mcp-deployments/${encodeURIComponent(deployment_id)}?${params}`, undefined,
+        expected_scope && await pinnedRequestOptions(ctx, expected_scope),
       );
       return ok(`Deleted MCP deployment ${deployment_id}.`, {
         deployment_id,
@@ -328,47 +337,153 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
     }
   });
 
-  server.registerTool("yaaif_mcp_deployment_register", {
+  registerCheckedTool(server, "yaaif_mcp_deployment_register", {
     description: "Register a deployed MCP server into the agent-service tool catalog.",
-    inputSchema: { deployment_id: z.string(), spec_id: z.string().optional(), slot_key: z.string().optional(), spec_version: z.number().int().positive().optional() },
-  }, async ({ deployment_id, spec_id, slot_key, spec_version }) => {
+    inputSchema: { deployment_id: z.string(), ...optionalScenarioSlot, expected_scope: reviewedScopeSchema.optional(), operation_id: operationId.optional() },
+  }, args => validateScenarioSlot(args), async ({ deployment_id, spec_id, slot_key, spec_version, expected_scope, operation_id = randomUUID() }) => {
+    let request: Awaited<ReturnType<typeof pinnedRequestOptions>>;
+    try {
+      request = await pinnedRequestOptions(ctx, expected_scope);
+    } catch (error) { return fail(String(error)); }
+    const scope = reviewedScope(request.expectedContext);
+    const check = deploymentAttemptCheck(ctx, deployment_id, scope, {action: "register", operation_id});
+    const pendingBinding = spec_id && {pending: true, spec_id, slot_key, spec_version, expected_scope: scope, registration_operation_id: operation_id};
     try {
       const deployment = await ctx.api.apiJSON<DeploymentRecord>(
         "POST",
         `/api/mcp-deployments/${encodeURIComponent(deployment_id)}/register`,
-        {},
+        {operation_id}, {...request, retryStaleSocket: false},
       );
-	  let scenario_binding: unknown;
-	  if (spec_id && slot_key && spec_version) {
-		if (!deployment.external_mcp_server_id) {
-		  return fail("MCP deployment registered but did not return an external MCP server id; retry status/register before binding.", { deployment });
-		}
-		scenario_binding = await ctx.api.agentJSON("POST", `/api/agent-specs/${encodeURIComponent(spec_id)}/bindings`, {
-		  expected_version: spec_version, slot_key, kind: "mcp_server", entity_id: deployment.external_mcp_server_id,
-		  entity_name: deployment.name || deployment_id, source: "cursor_plugin",
-		});
-	  }
+      if (deployment?.id !== deployment_id) throw new Error("The response did not identify the requested deployment.");
+      const registration_state = registrationAttemptState(deployment, operation_id);
+      if (registration_state !== "registered") {
+        const receipt = {
+          deployment, deployment_id, operation_id, registration_state, next_calls: [check],
+          ...(pendingBinding && {scenario_binding: pendingBinding}),
+        };
+        return registration_state === "failed" ? fail("The controller reported a registration failure.", receipt)
+          : ok("Registration requested. Check status for controller confirmation.", receipt);
+      }
+      let scenario_binding: unknown;
+      if (spec_id && slot_key && spec_version) {
+        const slot = { spec_id, slot_key, spec_version };
+        const receipt = { ...deployment, id: deployment.id || deployment_id };
+        try {
+          scenario_binding = await bindDeployment(ctx, slot, deployment.external_mcp_server_id!, deployment.name || deployment_id, request);
+        } catch (error) {
+          return incompleteBinding(ctx, "register", receipt, slot, error, scope, operation_id);
+        }
+      }
       return ok("Registered MCP deployment into catalog.", {
-        deployment,
-		...(scenario_binding ? { scenario_binding } : {}),
+        deployment, operation_id, registration_state, next_calls: [check],
+        ...(scenario_binding ? { scenario_binding } : {}),
       });
     } catch (e) {
-      return fail(String(e));
+      return deploymentRequestFailure(ctx, "register", deployment_id, e, operation_id, check, scope, pendingBinding);
     }
+  });
+
+  server.registerTool("yaaif_mcp_deployment_bind_scenario", {
+    description: "Bind an already registered deployment to a Scenario slot using the reviewed Scenario version.",
+    inputSchema: {
+      deployment_id: z.string().min(1), server_id: z.string().min(1), spec_id: z.string().min(1),
+      slot_key: z.string().min(1), spec_version: z.number().int().positive(), expected_scope: reviewedScopeSchema.optional(),
+      registration_operation_id: operationId.optional(),
+    },
+  }, async ({ deployment_id, server_id, expected_scope, registration_operation_id, ...slot }) => {
+    try {
+      const request = await pinnedRequestOptions(ctx, expected_scope);
+      const deployment = await ctx.api.apiJSON<DeploymentRecord>("GET", `/api/mcp-deployments/${encodeURIComponent(deployment_id)}`, undefined, request);
+      if (deployment.id !== deployment_id) return fail("The deployment lookup returned a different ID.");
+      const registration_state = registration_operation_id ? registrationAttemptState(deployment, registration_operation_id) : registrationState(deployment);
+      if (registration_state !== "registered") {
+        const scope = reviewedScope(request.expectedContext);
+        return fail("The current deployment registration is unconfirmed. Check status before binding.", {
+          deployment_id, registration_state, ...(registration_operation_id
+            ? {next_calls: [deploymentAttemptCheck(ctx, deployment_id, scope, {action: "register", operation_id: registration_operation_id})]}
+            : deploymentFollowUps(ctx, deployment_id, ["status"], scope)),
+        });
+      }
+      if (deployment.external_mcp_server_id !== server_id) {
+        return fail("The deployment's registered server changed. Check its status before binding.");
+      }
+      return ok("Bound the registered server to the Scenario slot.", {
+        scenario_binding: await bindDeployment(ctx, slot, server_id, deployment.name || deployment_id, request),
+      });
+    } catch (e) { return fail(String(e)); }
   });
 
   server.registerTool("yaaif_mcp_deployment_status", {
     description:
-      "Get MCP deployment status (phase, status_stages, generated_endpoint, kubernetes_namespace, overlay/compose paths).",
-    inputSchema: { deployment_id: z.string() },
-  }, async ({ deployment_id }) => {
+      "Get the phase, endpoint, resource generation, and controller conditions of a YAAIF MCPServer.",
+    inputSchema: { deployment_id: z.string(), expected_source_commit: z.string().regex(/^[a-f0-9]{40}$/).optional(), expected_deployment_name: z.string().optional(), after_generation: z.number().int().nonnegative().safe().optional(), expected_scope: reviewedScopeSchema.optional(), attempt: deploymentAttempt.optional() },
+  }, async ({ deployment_id, expected_source_commit, expected_deployment_name, after_generation, expected_scope, attempt }) => {
     try {
-      return ok("Fetched MCP deployment.", {
-        deployment: await ctx.api.apiJSON(
-          "GET",
-          `/api/mcp-deployments/${encodeURIComponent(deployment_id)}`,
-        ),
-      });
+      const query = attempt ? `?operation_id=${encodeURIComponent(attempt.operation_id)}` : "";
+      const request = await pinnedRequestOptions(ctx, expected_scope);
+      const deployment = await ctx.api.apiJSON<DeploymentRecord>(
+        "GET", `/api/mcp-deployments/${encodeURIComponent(deployment_id)}${query}`, undefined, request,
+      );
+      if ((after_generation !== undefined || attempt) && deployment.id !== deployment_id) return fail("The rollout lookup returned a different deployment.");
+      const status = deployment.status;
+      // The service keeps the top-level phase pending until the controller observes this generation.
+      const rollout_ready = deployment.phase === "running" && !!status &&
+        status.replicas > 0 && status.ready_replicas === status.replicas;
+      const receipt = {deployment, rollout_ready, registration_state: registrationState(deployment)};
+      const saved = deployment.operation_attempt;
+      if (attempt && saved && (saved.operation_id !== attempt.operation_id ||
+          (saved.state !== "not_recorded" && saved.action !== attempt.action))) {
+        return fail("The recorded deployment operation does not match the requested action and ID.");
+      }
+      if (attempt && attempt.action !== "register") {
+        const current = saved ? saved.state === "current" && saved.generation === deployment.resource?.generation
+          : attempt.action === "redeploy" && deployment.resource?.redeploy_operation_id === attempt.operation_id;
+        const confirmed = current && observesCurrentResource(deployment) && rollout_ready && deployment.desired_state === "running";
+        const state = saved?.state === "superseded" ? "superseded" : confirmed ? "confirmed" : "unconfirmed";
+        const message = state === "superseded" ? "A later deployment change superseded this attempt."
+          : confirmed ? `Verified this ${attempt.action} is running.` : `This ${attempt.action} is unconfirmed.`;
+        if (expected_source_commit && attempt.action === "deploy") {
+          const expected = {deployment_id, expected_source_commit, expected_deployment_name};
+          if ((expected_deployment_name && deployment.name !== expected_deployment_name) || deployment.managed_source_commit !== expected_source_commit) {
+            return fail("The target or its saved commit differs from the reviewed promotion.", {...receipt, ...attempt, ...expected,
+              release_state: state === "superseded" ? state : "unconfirmed"});
+          }
+          const release_state = state === "superseded" ? state
+            : confirmed && deployment.running_source_commit === expected_source_commit ? "confirmed" : "pending";
+          return ok(message, {...receipt, ...attempt, ...expected, release_state});
+        }
+        return ok(message, {...receipt, ...attempt, [`${attempt.action}_state`]: state});
+      }
+      if (attempt?.action === "register") {
+        const registration_state = saved?.state === "superseded" ? "superseded"
+          : saved && (saved.state !== "current" || saved.generation !== deployment.resource?.generation) ? "pending"
+          : registrationAttemptState(deployment, attempt.operation_id);
+        const result = {...receipt, ...attempt, registration_state};
+        return registration_state === "failed" ? fail("The controller reported a failure for this registration attempt.", result)
+          : ok(registration_state === "registered" ? "Verified this registration attempt." : "This registration is unconfirmed.", result);
+      }
+      if (after_generation !== undefined) {
+        const generation = deployment.resource?.generation ?? 0;
+        const observed = generation > after_generation && status?.observed_generation === generation;
+        const confirmed = observed && deployment.desired_state === "running" && rollout_ready &&
+          deployment.resource?.exists !== false && !deployment.resource?.deleting_at;
+        return ok(confirmed ? "Verified a newer deployment generation is running." : "A newer running generation is not yet confirmed.",
+          {...receipt, previous_generation: after_generation, deploy_state: confirmed ? "confirmed" : "unconfirmed"});
+      }
+      if (expected_source_commit) {
+        const expected = {deployment_id, expected_source_commit, expected_deployment_name};
+        if (deployment.id !== deployment_id || (expected_deployment_name && deployment.name !== expected_deployment_name) ||
+            deployment.managed_source_commit !== expected_source_commit) {
+          return fail("The release target or its saved commit differs from the reviewed promotion.", {...receipt, ...expected, release_state: "unconfirmed"});
+        }
+        const confirmed = rollout_ready && deployment.running_source_commit === expected_source_commit;
+        return ok(confirmed ? "Verified the released commit is running." : "The released commit is not yet confirmed running.",
+          {...receipt, ...expected, release_state: confirmed ? "confirmed" : "pending"});
+      }
+      return ok("Fetched MCP deployment.", {...receipt, ...(deployment.id === deployment_id && deployment.definition_revision && {
+        ...deploymentFollowUps(ctx, deployment_id, [deployment.desired_state === "running" ? "redeploy" : "deploy"],
+          reviewedScope(request.expectedContext), deployment.definition_revision),
+      })});
     } catch (e) {
       return fail(String(e));
     }
@@ -376,21 +491,14 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
 
   server.registerTool("yaaif_mcp_deployment_logs", {
     description:
-      "Fetch MCP deployment logs. Routes automatically: docker_compose → /logs; kubernetes_gitops → /k8s/logs.",
-    inputSchema: { deployment_id: z.string(), tail: z.number().optional() },
-  }, async ({ deployment_id, tail }) => {
+      "Fetch MCPServer container logs.",
+    inputSchema: { deployment_id: z.string(), tail: z.number().optional(), expected_scope: reviewedScopeSchema.optional() },
+  }, async ({ deployment_id, tail, expected_scope }) => {
     try {
-      const deployment = await ctx.api.apiJSON<DeploymentRecord>(
-        "GET",
-        `/api/mcp-deployments/${encodeURIComponent(deployment_id)}`,
-      );
-      const method = deployment.deployment_method;
-      const path = deploymentLogsPath(deployment_id, method, tail);
-      const logs = await ctx.api.apiJSON("GET", path);
-      return ok("Fetched MCP deployment logs.", {
-        logs,
-        deployment_method: method,
-        source: isK8s(method) ? "k8s" : "docker_compose",
+      const path = deploymentLogsPath(deployment_id, tail);
+      const { text, truncated } = await ctx.api.apiText(path, 64 * 1024, expected_scope && await pinnedRequestOptions(ctx, expected_scope));
+      return ok(truncated ? "Fetched the first 64 KiB of deployment logs." : "Fetched MCP deployment logs.", {
+        logs: text, truncated, source: "k8s",
       });
     } catch (e) {
       return fail(String(e));
@@ -398,33 +506,52 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
   });
 
   server.registerTool("yaaif_mcp_deployment_k8s_status", {
-    description:
-      "Kubernetes runtime introspection for a kubernetes_gitops deployment (pod + Deployment status). Returns clear error if K8s integration is disabled.",
-    inputSchema: { deployment_id: z.string() },
-  }, async ({ deployment_id }) => {
-    const id = encodeURIComponent(deployment_id);
-    const out: Record<string, unknown> = {};
-    const errors: Record<string, string> = {};
-    const load = async (key: string, path: string) => {
-      try {
-        out[key] = await ctx.api.apiJSON("GET", path);
-      } catch (e) {
-        errors[key] = String(e);
+    description: "Read Kubernetes deployment and pod status with recent events, newest first.",
+    inputSchema: {
+      deployment_id: z.string(),
+      expected_scope: reviewedScopeSchema.optional(),
+      event_limit: z.number().int().min(1).max(50).optional().describe("Number of recent Kubernetes events (default 20)."),
+    },
+  }, async ({ deployment_id, event_limit = 20, expected_scope }) => {
+    let request: Awaited<ReturnType<typeof pinnedRequestOptions>>;
+    try { request = await pinnedRequestOptions(ctx, expected_scope); }
+    catch (error) { return fail(String(error)); }
+    const base = `/api/mcp-deployments/${encodeURIComponent(deployment_id)}`;
+    let runtime: Record<string, unknown> = {};
+    const errors: Record<string, unknown> = {};
+    try {
+      runtime = await ctx.api.apiJSON<Record<string, unknown>>("GET", `${base}/pods`, undefined, request);
+    } catch (error) {
+      if (!(error instanceof ApiHttpError) || error.status !== 404) return fail(String(error));
+      const loadLegacy = async (key: "pod" | "deployment") => {
+        try {
+          runtime[key] = await ctx.api.apiJSON("GET", `${base}/k8s/${key}`, undefined, request);
+        } catch (e) {
+          errors[key] = String(e);
+        }
+      };
+      await Promise.all([loadLegacy("pod"), loadLegacy("deployment")]);
+      if (!Object.keys(runtime).length) {
+        return fail(`Kubernetes status unavailable (is DEPLOYMENT_KUBERNETES_ENABLED set?). ${Object.values(errors).join("; ")}`);
       }
-    };
-    await Promise.all([
-      load("pod", `/api/mcp-deployments/${id}/k8s/pod`),
-      load("deployment", `/api/mcp-deployments/${id}/k8s/deployment`),
-    ]);
-    if (Object.keys(errors).length && Object.keys(out).length === 0) {
-      return fail(
-        `Kubernetes status unavailable (is DEPLOYMENT_KUBERNETES_ENABLED set?). ${Object.values(errors).join("; ")}`,
-      );
     }
-    return ok("Fetched Kubernetes deployment status.", {
-      ...out,
-      ...(Object.keys(errors).length ? { errors } : {}),
-    });
+    try {
+      const result = await ctx.api.apiJSON<{ items: Array<{ message?: string }> }>("GET", `${base}/events?limit=${event_limit}`, undefined, request);
+      if (!Array.isArray(result.items)) throw new Error("Invalid Kubernetes events response");
+      runtime.events = result.items.slice(0, event_limit).map((event) =>
+        event.message && event.message.length > 1024
+          ? { ...event, message: event.message.slice(0, 1024) + "…", message_truncated: true }
+          : event);
+    } catch (error) {
+      errors.events = {
+        message: String(error).slice(0, 300),
+        ...(error instanceof ApiHttpError ? { http_status: error.status } : {}),
+      };
+    }
+    if (Object.keys(errors).length) {
+      return ok("Fetched partial Kubernetes deployment status.", { ...runtime, errors });
+    }
+    return ok("Fetched Kubernetes deployment status.", runtime);
   });
 
   server.registerTool("yaaif_mcp_deployments_list", {
@@ -442,11 +569,11 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
     }
   });
 
-  // These resolve the mapped Git PAT. Only the OpenCode bridge may call them.
+  // The platform resolves the Git credential for the OpenCode workspace.
   if (ctx.cfg.client.id === "opencode") {
     server.registerTool("yaaif_mcp_source_pull", {
       description:
-        "Clone or update an MCP server's git remote into the OpenCode project. Uses the deployment's mapped Git PAT on the platform. Never returns the token. No-ops with a clear message when the server has no source remote.",
+        "Clone or update an MCP server in the OpenCode workspace. Uses tenant MCP Git settings for managed projects or the server's Git mapping for other projects. Never returns the Git credential.",
       inputSchema: { server_id: z.string() },
     }, async ({ server_id }) => syncMCPSource(ctx, server_id, "pull"));
 
@@ -463,14 +590,10 @@ async function syncMCPSource(ctx: Ctx, serverID: string, action: "pull" | "push"
     const result = await ctx.api.apiJSON<Record<string, unknown>>("POST", "/api/opencode/source-git", {
       server_id: serverID,
       action,
-    });
+    }, action === "pull" ? { timeoutMs: 190_000, retryStaleSocket: false } : undefined);
     const message = typeof result.message === "string" && result.message ? result.message : `Source git ${action} finished.`;
     return ok(message, { result });
   } catch (e) {
     return fail(String(e));
   }
-}
-
-function isK8s(method?: string): boolean {
-  return (method || "").trim() === "kubernetes_gitops";
 }

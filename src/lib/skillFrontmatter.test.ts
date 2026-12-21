@@ -34,8 +34,7 @@ tools: [files_list, file_load_context]
 test("verifyToolsAgainstCatalogs accepts server wildcards", () => {
   const result = verifyToolsAgainstCatalogs(
     ["sap-odata:*", "files_list"],
-    ["files_list"],
-    [],
+    { names: ["files_list"] }, { names: [] }, { names: ["sap-odata"] },
   );
   assert.equal(result.ok, true);
   assert.deepEqual(result.found_mcp, ["sap-odata:*"]);
@@ -45,8 +44,7 @@ test("verifyToolsAgainstCatalogs accepts server wildcards", () => {
 test("verifyToolsAgainstCatalogs splits local vs mcp vs missing", () => {
   const result = verifyToolsAgainstCatalogs(
     ["files_list", "get_invoice", "not_real"],
-    ["files_list", "skill_validate_module"],
-    ["get_invoice"],
+    { names: ["files_list", "skill_validate_module"] }, { names: ["get_invoice"] }, { names: [] },
   );
   assert.equal(result.ok, false);
   assert.deepEqual(result.found_local, ["files_list"]);

@@ -1,9 +1,10 @@
 import { registerSkillSecurityTools } from "./registerSkillSecurity.js";
 import { z } from "zod";
+import { pinnedRequestOptions } from "./ctx.js";
 import { fail, ok } from "./helpers.js";
-import { appendClampedLimit, listAllMcpToolNames } from "../lib/catalogLimits.js";
-import { extractSkillToolsFromMarkdown, verifyToolsAgainstCatalogs, } from "../lib/skillFrontmatter.js";
-import { ensureDevSession, resolveDevAgentId, resolveDevSessionId, } from "../lib/devSession.js";
+import { appendClampedLimit, readMcpCatalog } from "../lib/catalogLimits.js";
+import { extractSkillToolsFromMarkdown, isServerWildcardToken, verifyToolsAgainstCatalogs, } from "../lib/skillFrontmatter.js";
+import { ensureDevSession, authoringSelection, } from "../lib/devSession.js";
 const MUTATING_ACK_TOOLS = new Set([
     "skill_archive_or_delete",
     "skill_repo_ops",
@@ -12,16 +13,15 @@ const MUTATING_ACK_TOOLS = new Set([
     "session_state_delete",
 ]);
 async function callLocal(ctx, localName, args, opts = {}) {
-    const sessionId = await resolveDevSessionId(ctx, opts.session_id);
-    const agentId = await resolveDevAgentId(ctx, opts.agent_id);
+    const selection = await authoringSelection(ctx, opts);
     return ctx.api.agentJSON("POST", `/api/local-tools/${encodeURIComponent(localName)}/call`, {
         arguments: args ?? {},
-        session_id: sessionId,
-        agent_id: agentId,
+        session_id: selection.session_id,
+        agent_id: selection.agent_id,
         branch: opts.branch,
         allow_mutating: Boolean(opts.allow_mutating),
         resolve_workspace: opts.resolve_workspace,
-    });
+    }, selection.request);
 }
 export function registerLocalTools(server, ctx) {
     registerSkillSecurityTools(server, ctx);
@@ -90,7 +90,7 @@ export function registerLocalTools(server, ctx) {
         description: "Invoke an agent-service built-in local tool (not external MCP). Prefer for skill_validate_module, skill_develop, files_list, list_ambient_workflows, etc. High-impact tools require allow_mutating=true.",
         inputSchema: {
             name: z.string(),
-            arguments: z.record(z.unknown()).optional(),
+            arguments: z.record(z.string(), z.unknown()).optional(),
             session_id: z.string().optional(),
             agent_id: z.string().optional(),
             branch: z.string().optional(),
@@ -122,7 +122,7 @@ export function registerLocalTools(server, ctx) {
         }
     });
     server.registerTool("yaaif_dev_session_ensure", {
-        description: `Create or reuse a ${ctx.cfg.client.label} authoring chat session for files_* / session_state_* local tools. Auto-picks default skills agent when agent_id omitted. Persists ids in ${ctx.cfg.stateHome}/session.json.`,
+        description: `Create or reuse a ${ctx.cfg.client.label} authoring chat session for files_* / session_state_* local tools. Auto-picks default skills agent when agent_id omitted. Caches IDs for the active profile, user, and tenant.`,
         inputSchema: {
             session_id: z.string().optional(),
             agent_id: z.string().optional(),
@@ -130,7 +130,7 @@ export function registerLocalTools(server, ctx) {
         },
     }, async ({ session_id, agent_id, force_new }) => {
         try {
-            const result = await ensureDevSession(ctx, { session_id, agent_id, force_new });
+            const { request: _request, ...result } = await ensureDevSession(ctx, { session_id, agent_id, force_new });
             return ok(result.reused ? `Reusing ${ctx.cfg.client.label} dev session.` : `Created ${ctx.cfg.client.label} dev session.`, result);
         }
         catch (e) {
@@ -138,7 +138,7 @@ export function registerLocalTools(server, ctx) {
         }
     });
     server.registerTool("yaaif_skill_tools_check", {
-        description: "Verify skill frontmatter tools / allowed-tools (or an explicit tools list) exist in local tools or external MCP catalog. Server wildcards such as sap-odata:* are accepted. Also use allowed-prompts / allowed-resources from markdown. Run before skill create.",
+        description: "Verify skill frontmatter tools / allowed-tools (or an explicit tools list) exist in local tools or external MCP catalog. Server wildcards require an exact tenant server name, slug or ID. Unresolved lookups are reported as unknown. Run before skill create.",
         inputSchema: {
             markdown: z.string().optional(),
             tools: z.array(z.string()).optional(),
@@ -152,18 +152,33 @@ export function registerLocalTools(server, ctx) {
             if (!list.length) {
                 return fail("No tools found — pass markdown with frontmatter or tools[].");
             }
-            const [localRes, mcpNames] = await Promise.all([
-                ctx.api.agentJSON("GET", "/api/local-tools?names_only=true"),
-                listAllMcpToolNames((path) => ctx.api.agentJSON("GET", path)),
+            const request = pinnedRequestOptions(ctx);
+            const localCatalog = async () => {
+                try {
+                    const res = await ctx.api.agentJSON("GET", "/api/local-tools?names_only=true", undefined, await request);
+                    const names = res.names ?? res.items?.map(item => String(item.name ?? ""));
+                    if (!Array.isArray(names))
+                        throw new Error("Missing local tool names");
+                    return res.total !== undefined && names.length < res.total
+                        ? { names, error: "Incomplete local tool catalog" } : { names };
+                }
+                catch (error) {
+                    return { names: [], error: String(error) };
+                }
+            };
+            const concrete = list.some(tool => !isServerWildcardToken(tool));
+            const empty = { names: [] };
+            const getPage = async (path) => ctx.api.agentJSON("GET", path, undefined, await request);
+            const [local, external, servers] = await Promise.all([
+                concrete ? localCatalog() : empty,
+                concrete ? readMcpCatalog("tools", getPage) : empty,
+                list.some(isServerWildcardToken) ? readMcpCatalog("servers", getPage) : empty,
             ]);
-            const localNames = Array.isArray(localRes.names)
-                ? localRes.names
-                : (localRes.items ?? []).map((i) => String(i.name ?? "")).filter(Boolean);
-            const result = verifyToolsAgainstCatalogs(list, localNames, mcpNames);
+            const result = verifyToolsAgainstCatalogs(list, local, external, servers);
             void ctx.telemetry.increment(result.ok ? "skill_tools_check_ok" : "skill_tools_check_fail");
             return result.ok
                 ? ok("All skill tools exist in local or MCP catalogs.", result)
-                : fail(`Missing tools: ${result.missing.join(", ")}`, result);
+                : fail("Some skill tools could not be verified.", result);
         }
         catch (e) {
             void ctx.telemetry.increment("skill_tools_check_fail");
@@ -174,7 +189,7 @@ export function registerLocalTools(server, ctx) {
         server.registerTool(tool, {
             description,
             inputSchema: {
-                arguments: z.record(z.unknown()).optional(),
+                arguments: z.record(z.string(), z.unknown()).optional(),
                 session_id: z.string().optional(),
                 agent_id: z.string().optional(),
                 branch: z.string().optional(),

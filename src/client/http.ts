@@ -1,17 +1,16 @@
+import { requestContext, sameContext, type RequestContext } from "../auth/context.js";
 import type { AuthClient } from "../auth/oidc.js";
 import type { Config } from "../config.js";
 import { encodeMultipart } from "../lib/toolPackageInspect.js";
 import { yaaifFetch } from "./tls.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 export type ApiRequestOpts = {
+  retryStaleSocket?: boolean;
   timeoutMs?: number;
   headers?: Record<string, string>;
-  expectedContext?: {
-    subject: string;
-    tenant: string;
-    profile: string;
-    origin: string;
-  };
+  expectedContext?: RequestContext;
   onResponse?: (response: Response) => void;
 };
 
@@ -50,6 +49,12 @@ export class ApiContextChangedError extends Error {
 /** Bounded machine-readable diagnostics alongside the existing HTTP message. */
 export class ApiHttpError extends Error {
   readonly code?: string;
+  readonly release?: { run_id: string; deployment_id: string; commit: string; operation_id?: string };
+  readonly observedArtifact?: unknown;
+  readonly currentMappings?: unknown[];
+  readonly currentRevision?: number;
+  readonly currentPublishedVersion?: number;
+  readonly currentMapping?: unknown;
   readonly details: string[];
   readonly files: string[];
   constructor(message: string, readonly status: number, payload?: unknown) {
@@ -58,6 +63,19 @@ export class ApiHttpError extends Error {
     const nested = root.error && typeof root.error === "object" ? root.error as Record<string, unknown> : root;
     const code = nested.error_code ?? nested.code ?? root.error_code ?? root.code;
     this.code = typeof code === "string" ? code.slice(0, 128) : undefined;
+    if (this.code === "profile_revision_conflict") {
+      if (Array.isArray(root.current_mappings)) this.currentMappings = root.current_mappings;
+      if (typeof root.current_revision === "number") this.currentRevision = root.current_revision;
+    }
+    if (this.code === "publication_conflict" && typeof root.current_published_version === "number") this.currentPublishedVersion = root.current_published_version;
+    if (this.code === "mapping_conflict") this.currentMapping = root.mapping;
+    if (this.code === "artifact_conflict") this.observedArtifact = root.observed;
+    if (this.code === "release_saved_apply_failed" && root.partial_success === true &&
+        typeof root.run_id === "string" && typeof root.deployment_id === "string" && typeof root.commit === "string" &&
+        [root.run_id, root.deployment_id].every(id => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) &&
+        /^[0-9a-f]{40}$/.test(root.commit)) {
+      this.release = { run_id: root.run_id, deployment_id: root.deployment_id, commit: root.commit, ...(typeof root.operation_id === "string" && {operation_id: root.operation_id}) };
+    }
     const strings = (value: unknown, max: number) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").slice(0, 50).map(item => item.slice(0, max)) : [];
     this.details = strings(nested.details ?? root.details, 1000);
     this.files = strings(nested.files ?? root.files, 512);
@@ -68,6 +86,7 @@ export class ApiClient {
   constructor(
     readonly cfg: Config,
     private readonly auth: AuthClient,
+    private readonly pinnedContext?: RequestContext,
   ) {}
 
   agentJSON<T = unknown>(
@@ -77,6 +96,31 @@ export class ApiClient {
     opts?: ApiRequestOpts,
   ): Promise<T> {
     return this.doJSON<T>(this.cfg.agentBaseUrl, method, path, body, opts);
+  }
+
+  async connectAgentMCP(opts: ApiRequestOpts, signal?: AbortSignal): Promise<Client> {
+    const endpoint = new URL(this.cfg.agentBaseUrl + "/api/mcp");
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      fetch: async (input, init) => {
+        if (String(input) !== endpoint.href) throw new Error("Unexpected agent MCP endpoint");
+        const auth = await this.authHeaders(endpoint.pathname, opts.expectedContext);
+        const headers = new Headers(init?.headers);
+        new Headers(opts.headers).forEach((value, key) => headers.set(key, value));
+        headers.set("Authorization", auth.Authorization);
+        headers.set("X-Tenant-ID", auth["X-Tenant-ID"]);
+        return yaaifFetch(input, {
+          ...init, headers, streamResponse: true, timeoutMs: opts.timeoutMs, retryStaleSocket: false, retries: 0,
+        });
+      },
+    });
+    const client = new Client({ name: "yaaif-platform-mcp", version: "1.0.0" });
+    try {
+      await client.connect(transport, { signal });
+      return client;
+    } catch (error) {
+      await client.close().catch(() => {});
+      throw error;
+    }
   }
 
   apiJSON<T = unknown>(
@@ -116,9 +160,83 @@ export class ApiClient {
   docsJSON<T = unknown>(
     method: string,
     path: string,
-    opts?: ApiRequestOpts,
+    opts?: ApiRequestOpts & {expectedDocsEndpoint?: string},
   ): Promise<T> {
-    return this.doPublicJSON<T>(this.cfg.docsBaseUrl, method, path, opts);
+    const endpoint = this.cfg.docsBaseUrl;
+    if (opts?.expectedDocsEndpoint !== undefined && opts.expectedDocsEndpoint !== endpoint) {
+      return Promise.reject(new Error("The active docs installation changed."));
+    }
+    return this.doPublicJSON<T>(endpoint, method, path, opts);
+  }
+
+  async apiText(path: string, maxBytes: number, opts?: ApiRequestOpts): Promise<{ text: string; truncated: boolean }> {
+    const base = this.cfg.apiBaseUrl;
+    const headers = await this.authHeaders(path, opts?.expectedContext);
+    headers.Accept = "text/plain";
+    const response = await yaaifFetch(`${base}${path}`, { method: "GET", headers });
+    const reader = response.body?.getReader();
+    const decoder = new TextDecoder();
+    let remaining = response.ok ? maxBytes : MAX_ERROR_TEXT;
+    let text = "";
+    let truncated = false;
+    if (reader) {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            text += decoder.decode();
+            break;
+          }
+          text += decoder.decode(value.subarray(0, remaining), { stream: true });
+          remaining -= value.byteLength;
+          if (remaining < 0) {
+            truncated = true;
+            await reader.cancel();
+            break;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    if (!response.ok) {
+      throw new ApiHttpError(`GET ${path} failed (${response.status}): ${text.trim()}${truncated ? "…" : ""}`, response.status);
+    }
+    return { text, truncated };
+  }
+
+  async apiBytes(path: string, maxBytes: number, opts?: ApiRequestOpts): Promise<Buffer> {
+    return this.readBytes(this.cfg.apiBaseUrl, path, maxBytes, opts);
+  }
+
+  agentBytes(path: string, maxBytes: number, opts?: ApiRequestOpts): Promise<Buffer> {
+    return this.readBytes(this.cfg.agentBaseUrl, path, maxBytes, opts);
+  }
+
+  private async readBytes(base: string, path: string, maxBytes: number, opts?: ApiRequestOpts): Promise<Buffer> {
+    const headers = await this.authHeaders(path, opts?.expectedContext);
+    headers.Accept = "application/octet-stream";
+    const response = await yaaifFetch(`${base}${path}`, { method: "GET", headers, timeoutMs: opts?.timeoutMs });
+    if (!response.ok) {
+      await this.parseJSON("GET", path, response);
+      throw new Error("Failed to download the file.");
+    }
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("The file is empty.");
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) throw new Error("The file exceeds the download limit.");
+        chunks.push(value);
+      }
+    } finally {
+      await reader.cancel();
+    }
+    return Buffer.concat(chunks, size);
   }
 
   apiForm<T = unknown>(
@@ -140,22 +258,12 @@ export class ApiClient {
 
   private async authHeaders(
     path: string,
-    expected?: ApiRequestOpts["expectedContext"],
+    expected: ApiRequestOpts["expectedContext"] = this.pinnedContext,
   ): Promise<Record<string, string>> {
     const { token, session } = await this.auth.accessToken();
-    const tenantId = (
-      session.tenant_id ||
-      this.cfg.defaultTenantId ||
-      ""
-    ).trim();
-    if (
-      expected &&
-      (session.subject !== expected.subject ||
-        tenantId !== expected.tenant ||
-        (this.cfg.activeProfileId || session.profile_id || "default") !==
-          expected.profile ||
-        `${this.cfg.apiBaseUrl}|${this.cfg.agentBaseUrl}` !== expected.origin)
-    ) {
+    const current = requestContext(this.cfg, session);
+    const tenantId = current.tenant;
+    if (expected && !sameContext(expected, current)) {
       throw new ApiContextChangedError();
     }
     if (!tenantId && !isTenantBootstrapPath(path)) {
@@ -212,7 +320,7 @@ export class ApiClient {
         headers: requestHeaders,
         body: payload,
         timeoutMs: opts?.timeoutMs,
-        retryStaleSocket: !requestHeaders.has("X-Governance-If-Match"),
+        retryStaleSocket: opts?.retryStaleSocket !== false && !requestHeaders.has("X-Governance-If-Match"),
       },
     );
     opts?.onResponse?.(response);
@@ -227,7 +335,7 @@ export class ApiClient {
     file: ApiFormFile,
     opts?: ApiRequestOpts,
   ): Promise<T> {
-    const headers = await this.authHeaders(path);
+    const headers = await this.authHeaders(path, opts?.expectedContext);
     const encoded = encodeMultipart(fields, {
       field: file.field || "file",
       filename: file.filename,
@@ -243,6 +351,7 @@ export class ApiClient {
         headers,
         body: encoded.buffer,
         timeoutMs: opts?.timeoutMs ?? 5 * 60 * 1000,
+        retryStaleSocket: opts?.retryStaleSocket,
       }),
     );
   }

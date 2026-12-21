@@ -49,8 +49,11 @@ test("custom steps chain in order before the reply, for file.ready only", () => 
   assert.deepEqual(failedNodes.map((n) => n.id), ["reply-to-origin", "done"]);
 });
 
-test("agent_id scopes the rule through filter_contains; both together are rejected", () => {
+test("agent_id scopes the rule to the exact origin agent; both together are rejected", () => {
   const [ready] = buildFileWorkflows({ events: ["file.ready"], agent_id: "agent-123" });
+  assert.equal(ready.trigger_rules[0].filter_mode, "origin_agent_id");
+  const [literal] = buildFileWorkflows({events: ["file.ready"], filter_contains: "agent-123"});
+  assert.equal(literal.trigger_rules[0].filter_mode, "text");
   assert.equal(((ready.trigger_rules as Array<Record<string, unknown>>)[0]).filter_contains, "agent-123");
   assert.throws(() => buildFileWorkflows({ agent_id: "a", filter_contains: "b" }), /either agent_id or filter_contains/);
 });

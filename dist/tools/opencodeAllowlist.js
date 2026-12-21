@@ -59,6 +59,7 @@ export const OPENCODE_ROUTERS = [
             "yaaif_platform_clone",
             "yaaif_scenario_copy",
             "yaaif_catalog_copy",
+            "yaaif_catalog_reconcile",
         ],
         actions: {
             yaaif_agent_copy: "agent_copy",
@@ -70,6 +71,7 @@ export const OPENCODE_ROUTERS = [
             yaaif_platform_clone: "profile_clone",
             yaaif_scenario_copy: "scenario_copy",
             yaaif_catalog_copy: "catalog_copy",
+            yaaif_catalog_reconcile: "catalog_reconcile",
         },
     },
     {
@@ -105,6 +107,7 @@ export const OPENCODE_ROUTERS = [
     },
     {
         name: "yaaif_operations",
+        actions: { yaaif_approval_task_status: "task_status" },
         description: "Investigate sessions and runs, record diagnoses, control ambient runs, and decide approval tasks.",
         prefixes: [
             "yaaif_ops_",
@@ -149,6 +152,7 @@ export const OPENCODE_ROUTERS = [
         description: "Inspect the tenant catalog and manage MCP servers, tools, and source synchronization.",
         prefixes: ["yaaif_mcp_"],
         names: ["yaaif_catalog_overview"],
+        aliases: { yaaif_mcp_credential_mapping_upsert: "credential_mapping_upsert" },
         actions: {
             yaaif_catalog_overview: "catalog_overview",
         },
@@ -203,7 +207,10 @@ export const OPENCODE_ROUTERS = [
             yaaif_roles_list: "roles_list",
             yaaif_approval_strategies_list: "strategies_list",
             yaaif_approval_strategy_get: "strategy_get",
+            yaaif_approval_strategy_bind_scenario: "strategy_bind_scenario",
             yaaif_approval_strategy_create: "strategy_create",
+            yaaif_approval_strategy_update: "strategy_update",
+            yaaif_approval_strategy_version_create: "strategy_version_create",
             yaaif_approval_strategy_publish: "strategy_publish",
         },
     },
@@ -211,5 +218,6 @@ export const OPENCODE_ROUTERS = [
 export const OPENCODE_TOOL_ALLOWLIST = [
     ...OPENCODE_CORE_TOOLS,
     ...OPENCODE_ROUTERS.map((router) => router.name),
+    "yaaif_planning",
 ];
 export const OPENCODE_TOOL_ALLOWLIST_SET = new Set(OPENCODE_TOOL_ALLOWLIST);

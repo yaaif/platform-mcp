@@ -42,11 +42,13 @@ export type YaaifFetchInit = Omit<RequestInit, "body"> & {
     retries?: number;
     /** Disable even stale-socket retries for reviewed, non-repeatable mutations. */
     retryStaleSocket?: boolean;
+    streamResponse?: boolean;
 };
 /**
  * fetch()-compatible helper that applies optional extra CA / client mTLS.
  * GET and HEAD retry briefly on gateway errors and connection resets, which is
  * what a service restart looks like. A reused keep-alive socket that the server
- * already closed is retried once for any method, because that request never ran.
+ * reset is retried once for any method unless the caller disables replay. The
+ * reset may occur after the server has received a write.
  */
 export declare function yaaifFetch(input: string | URL, init?: YaaifFetchInit): Promise<Response>;

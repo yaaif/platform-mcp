@@ -1,56 +1,32 @@
-import type { Ctx } from "../tools/ctx.js";
+import { sameContext } from "../auth/context.js";
+import { authenticatedContext, type Ctx } from "../tools/ctx.js";
 
-export type DevSessionPatch = {
-  session_id?: string;
-  agent_id?: string;
-};
+type Selection = { session_id?: string; agent_id?: string };
 
-export async function persistDevSession(ctx: Ctx, result: DevSessionPatch): Promise<void> {
-  await ctx.auth.patchSession({
-    dev_session_id: result.session_id,
-    dev_agent_id: result.agent_id,
-  });
+export async function authoringSelection(ctx: Ctx, explicit: Selection = {}) {
+  const { session, request } = await authenticatedContext(ctx);
+  const cached = sameContext(session.dev_session_context, request.expectedContext);
+  const cachedSession = cached ? session.dev_session_id : undefined;
+  const session_id = explicit.session_id?.trim() || cachedSession;
+  const agent_id = explicit.agent_id?.trim() || (cached && session_id === cachedSession ? session.dev_agent_id : undefined);
+  return { request, session_id, agent_id };
 }
 
-export async function resolveDevSessionId(ctx: Ctx, explicit?: string): Promise<string | undefined> {
-  if (explicit?.trim()) return explicit.trim();
-  const sess = await ctx.auth.session();
-  return sess?.dev_session_id?.trim() || undefined;
-}
-
-export async function resolveDevAgentId(ctx: Ctx, explicit?: string): Promise<string | undefined> {
-  if (explicit?.trim()) return explicit.trim();
-  const sess = await ctx.auth.session();
-  return sess?.dev_agent_id?.trim() || undefined;
-}
-
-/** Reuse the persisted authoring session, or create one via agent-service. */
-export async function ensureDevSession(
-  ctx: Ctx,
-  opts: { session_id?: string; agent_id?: string; force_new?: boolean } = {},
-): Promise<{ session_id: string; agent_id: string; reused: boolean }> {
-  if (!opts.force_new) {
-    const existing = await resolveDevSessionId(ctx, opts.session_id);
-    if (existing) {
-      const agentId = (await resolveDevAgentId(ctx, opts.agent_id)) || "";
-      return { session_id: existing, agent_id: agentId, reused: true };
-    }
+export async function ensureDevSession(ctx: Ctx, opts: Selection & { force_new?: boolean } = {}) {
+  const selection = await authoringSelection(ctx, opts);
+  if (!opts.force_new && selection.session_id) {
+    return { request: selection.request, session_id: selection.session_id, agent_id: selection.agent_id || "", reused: true };
   }
-  const result = await ctx.api.agentJSON<{
-    session_id?: string;
-    agent_id?: string;
-  }>("POST", "/api/local-tools/dev-session", {
-    session_id: opts.session_id || undefined,
-    agent_id: opts.agent_id || undefined,
-  });
-  const sessionId = String(result.session_id || "").trim();
-  if (!sessionId) {
-    throw new Error("dev-session response missing session_id");
+  const result = await ctx.api.agentJSON<Selection & { tenant_id?: string }>("POST", "/api/local-tools/dev-session", {
+    session_id: opts.session_id?.trim() || undefined,
+    agent_id: opts.agent_id?.trim() || undefined,
+  }, selection.request);
+  if (result.tenant_id && result.tenant_id !== selection.request.expectedContext.tenant) {
+    throw new Error("Authoring session belongs to another tenant.");
   }
-  await persistDevSession(ctx, result);
-  return {
-    session_id: sessionId,
-    agent_id: String(result.agent_id || opts.agent_id || "").trim(),
-    reused: false,
-  };
+  const session_id = result.session_id?.trim();
+  if (!session_id) throw new Error("dev-session response missing session_id");
+  const agent_id = result.agent_id?.trim() || opts.agent_id?.trim() || "";
+  await ctx.auth.saveDevSession(selection.request.expectedContext, session_id, agent_id);
+  return { request: selection.request, session_id, agent_id, reused: false };
 }

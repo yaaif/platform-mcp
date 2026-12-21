@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { fail, ok } from "./helpers.js";
 import { appendClampedLimit } from "../lib/catalogLimits.js";
-import { resolveDevSessionId } from "../lib/devSession.js";
+import { authoringSelection } from "../lib/devSession.js";
 /**
  * HTTP file/artifact helpers for ADK-style artifact names + versions.
  * Prefer local tools (yaaif_files_list / yaaif_load_artifacts / yaaif_file_load_context)
@@ -18,16 +18,16 @@ export function registerFileTools(server, ctx) {
         const name = artifact_name.trim();
         if (!name)
             return fail("artifact_name is required");
-        const sessionId = await resolveDevSessionId(ctx, session_id);
-        if (!sessionId) {
-            return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
-        }
-        const params = new URLSearchParams({
-            artifact_name: name,
-            session_id: sessionId,
-        });
         try {
-            const result = await ctx.api.agentJSON("GET", `/api/files/artifacts/versions?${params}`);
+            const { session_id: sessionId, request } = await authoringSelection(ctx, { session_id });
+            if (!sessionId) {
+                return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
+            }
+            const params = new URLSearchParams({
+                artifact_name: name,
+                session_id: sessionId,
+            });
+            const result = await ctx.api.agentJSON("GET", `/api/files/artifacts/versions?${params}`, undefined, request);
             return ok(`Listed versions for ${name}.`, { result, session_id: sessionId });
         }
         catch (e) {
@@ -39,28 +39,31 @@ export function registerFileTools(server, ctx) {
         inputSchema: {
             artifact_name: z.string(),
             session_id: z.string().optional(),
-            version: z.number().optional(),
+            version: z.number().int().positive().safe().optional().describe("One exact version. Omit only to delete all versions."),
             confirm: z.boolean(),
         },
     }, async ({ artifact_name, session_id, version, confirm }) => {
         if (!confirm)
             return fail("Set confirm=true to delete artifact versions.");
+        if (version !== undefined && (!Number.isSafeInteger(version) || version <= 0)) {
+            return fail("version must be a positive integer");
+        }
         const name = artifact_name.trim();
         if (!name)
             return fail("artifact_name is required");
-        const sessionId = await resolveDevSessionId(ctx, session_id);
-        if (!sessionId) {
-            return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
-        }
-        const params = new URLSearchParams({
-            artifact_name: name,
-            session_id: sessionId,
-        });
-        if (version !== undefined && version > 0)
-            params.set("version", String(version));
         try {
-            const result = await ctx.api.agentJSON("DELETE", `/api/files/artifacts?${params}`);
-            return ok(`Deleted artifact ${name}${version && version > 0 ? ` v${version}` : " (all versions)"}.`, {
+            const { session_id: sessionId, request } = await authoringSelection(ctx, { session_id });
+            if (!sessionId) {
+                return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
+            }
+            const params = new URLSearchParams({
+                artifact_name: name,
+                session_id: sessionId,
+            });
+            if (version !== undefined)
+                params.set("version", String(version));
+            const result = await ctx.api.agentJSON("DELETE", `/api/files/artifacts?${params}`, undefined, request);
+            return ok(`Deleted artifact ${name}${version !== undefined ? ` v${version}` : " (all versions)"}.`, {
                 result,
                 session_id: sessionId,
             });
@@ -80,18 +83,18 @@ export function registerFileTools(server, ctx) {
         const ref = file_id.trim();
         if (!ref)
             return fail("file_id is required");
-        const sessionId = await resolveDevSessionId(ctx, session_id);
-        if (!sessionId) {
-            return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
-        }
-        const params = new URLSearchParams({
-            file_id: ref,
-            session_id: sessionId,
-        });
-        if (version !== undefined && version > 0)
-            params.set("version", String(version));
         try {
-            const result = await ctx.api.agentJSON("GET", `/api/files/extracted?${params}`);
+            const { session_id: sessionId, request } = await authoringSelection(ctx, { session_id });
+            if (!sessionId) {
+                return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
+            }
+            const params = new URLSearchParams({
+                file_id: ref,
+                session_id: sessionId,
+            });
+            if (version !== undefined && version > 0)
+                params.set("version", String(version));
+            const result = await ctx.api.agentJSON("GET", `/api/files/extracted?${params}`, undefined, request);
             return ok(`Fetched extracted content for ${ref}.`, { result, session_id: sessionId });
         }
         catch (e) {
@@ -106,16 +109,16 @@ export function registerFileTools(server, ctx) {
             limit: z.number().optional(),
         },
     }, async ({ session_id, latest_only, limit }) => {
-        const sessionId = await resolveDevSessionId(ctx, session_id);
-        if (!sessionId) {
-            return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
-        }
-        const params = new URLSearchParams({ session_id: sessionId });
-        if (latest_only)
-            params.set("latest_only", "true");
-        appendClampedLimit(params, limit);
         try {
-            const result = await ctx.api.agentJSON("GET", `/api/files?${params}`);
+            const { session_id: sessionId, request } = await authoringSelection(ctx, { session_id });
+            if (!sessionId) {
+                return fail("session_id required — call yaaif_dev_session_ensure or pass session_id");
+            }
+            const params = new URLSearchParams({ session_id: sessionId });
+            if (latest_only)
+                params.set("latest_only", "true");
+            appendClampedLimit(params, limit);
+            const result = await ctx.api.agentJSON("GET", `/api/files?${params}`, undefined, request);
             return ok("Listed session files.", { result, session_id: sessionId, latest_only: Boolean(latest_only) });
         }
         catch (e) {

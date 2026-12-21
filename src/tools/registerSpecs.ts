@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { Ctx } from "./ctx.js";
+import { pinnedRequestOptions, reviewedScope, reviewedScopeSchema, type Ctx } from "./ctx.js";
+import { registerCheckedTool } from "./toolRegistry.js";
+import { ApiContextChangedError, ApiHttpError } from "../client/http.js";
+import { clientToolCall } from "./opencodeRouters.js";
 import { fail, ok } from "./helpers.js";
 import { appendClampedLimit } from "../lib/catalogLimits.js";
 
@@ -29,10 +34,16 @@ const segmentSchema = z.object({
   segment_key: z.string(),
   title: z.string().optional(),
   body_md: z.string().optional(),
-  payload: z.record(z.unknown()).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
   status: z.string().optional(),
   sort_order: z.number().optional(),
 });
+
+function scenarioDocumentFilename(kind: string, requested: string) {
+  const name = posix.basename(requested.trim()).replace(/[^a-zA-Z0-9._-]/gu, "-").replace(/^[.-]+|[.-]+$/g, "")
+    || kind.replaceAll("_", "-");
+  return /\.md$/i.test(name) ? name : name + ".md";
+}
 
 const expectedVersionSchema = z.number().int().positive();
 
@@ -321,12 +332,12 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     {
       description:
         "Load one Scenario (Agent Spec) by id or slug, including segments, slots, bindings, and workflow_design.",
-      inputSchema: { spec_id: z.string() },
+      inputSchema: { spec_id: z.string(), expected_scope: reviewedScopeSchema.optional() },
     },
-    async ({ spec_id }) => {
+    async ({ spec_id, expected_scope }) => {
       try {
         return ok("Fetched scenario.", {
-          spec: await ctx.api.agentJSON("GET", specPath(spec_id)),
+          spec: await ctx.api.agentJSON("GET", specPath(spec_id), undefined, expected_scope && await pinnedRequestOptions(ctx, expected_scope)),
         });
       } catch (e) {
         return fail(String(e));
@@ -383,7 +394,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
         segment_key: z.string(),
         title: z.string().optional(),
         body_md: z.string().optional(),
-        payload: z.record(z.unknown()).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
         status: z.string().optional(),
         sort_order: z.number().optional(),
       },
@@ -513,7 +524,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
       inputSchema: {
         spec_id: z.string(),
         expected_version: expectedVersionSchema,
-        preview_id: z.string().uuid(),
+        preview_id: z.guid(),
       },
     },
     async ({ spec_id, expected_version, preview_id }) => {
@@ -539,7 +550,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
       inputSchema: {
         spec_id: z.string(),
         expected_version: expectedVersionSchema,
-        preview_id: z.string().uuid(),
+        preview_id: z.guid(),
       },
     },
     async ({ spec_id, expected_version, preview_id }) => {
@@ -783,7 +794,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
         artifact_digest: z.string().max(512).optional(),
         report_uri: z.string().url().optional(),
         sbom_uri: z.string().url().optional(),
-        payload: z.record(z.unknown()).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
       },
     },
     async ({ spec_id, ...input }) => {
@@ -842,9 +853,9 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
         document: z.object({
           format: z.literal("yaaif.agent-spec.release/v1"),
           exported_at: z.string(),
-          revision: z.record(z.unknown()),
-          snapshot: z.record(z.unknown()),
-          provenance: z.array(z.record(z.unknown())),
+          revision: z.record(z.string(), z.unknown()),
+          snapshot: z.record(z.string(), z.unknown()),
+          provenance: z.array(z.record(z.string(), z.unknown())),
           manifest_hash: z.string().length(64),
         }),
       },
@@ -1147,7 +1158,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
         spec_id: z.string(),
         expected_version: expectedVersionSchema,
         direction: z.enum(["from_objects", "to_objects"]),
-        preview_id: z.string().uuid(),
+        preview_id: z.guid(),
       },
     },
     async ({ spec_id, expected_version, direction, preview_id }) => {
@@ -1236,7 +1247,7 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
         result: z.enum(["passed", "failed"]),
         source_id: z.string().optional(),
         summary: z.string().optional(),
-        payload: z.record(z.unknown()).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
         expires_at: z.string().datetime().optional(),
         provenance_uri: z.string().url().optional(),
         idempotency_key: z.string().min(8).max(128).optional(),
@@ -1433,12 +1444,14 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     {
       description:
         "List customer documents linked to a Scenario: requirement analysis, functional spec, technical spec, and estimate with timeline.",
-      inputSchema: { spec_id: z.string() },
+      inputSchema: { spec_id: z.string(), expected_scope: reviewedScopeSchema.optional() },
     },
-    async ({ spec_id }) => {
+    async ({ spec_id, expected_scope }) => {
       try {
+        const opts = await pinnedRequestOptions(ctx, expected_scope);
         return ok("Listed scenario documents.", {
-          result: await ctx.api.agentJSON("GET", specPath(spec_id, "/files")),
+          result: await ctx.api.agentJSON("GET", specPath(spec_id, "/files"), undefined, opts),
+          expected_scope: reviewedScope(opts.expectedContext),
         });
       } catch (e) {
         return fail(String(e));
@@ -1446,29 +1459,96 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
     },
   );
 
-  server.registerTool(
+  server.registerTool("yaaif_agent_spec_file_read", {
+    description: "Read a linked Scenario markdown document, or verify its file ID and exact UTF-8 content against the confirmed draft.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      spec_id: z.string().min(1), kind: specFileKind, expected_scope: reviewedScopeSchema.optional(),
+      expected_file_id: z.string().min(1).optional(),
+      expected_sha256: z.string().regex(/^[a-f0-9]{64}$/i).optional().describe("SHA-256 of the confirmed UTF-8 draft, also returned by file_put."),
+      expected_title: z.string().min(1).optional(),
+      expected_filename: z.string().min(1).optional(),
+      expected_absent: z.literal(true).optional().describe("Verify that no document is linked after an unlink."),
+    },
+  }, async ({ spec_id, kind, expected_file_id, expected_sha256, expected_scope, expected_title, expected_filename, expected_absent }) => {
+    if (expected_absent && (expected_file_id || expected_sha256 || expected_title || expected_filename)) {
+      return fail("Use either expected_absent or the expected file details.");
+    }
+    try {
+      const opts = await pinnedRequestOptions(ctx, expected_scope);
+      const path = specPath(spec_id, "/files");
+      const currentFile = async () => {
+        const response = await ctx.api.agentJSON<{ files: Array<{ kind: string; file_id: string; filename?: string; title?: string }> }>("GET", path, undefined, opts);
+        return response.files.find(file => file.kind === kind);
+      };
+      const file = await currentFile();
+      if (expected_absent) return file
+        ? fail("A document is still linked for this Scenario document kind.", {kind, file})
+        : ok("Verified that no document is linked for this Scenario document kind.", {kind, linked: false});
+      if (!file?.file_id) return fail("No file is linked for this Scenario document kind.", { kind });
+      if (expected_file_id && file.file_id !== expected_file_id) {
+        return fail("The linked file ID differs from the confirmed upload.", { file, expected_file_id });
+      }
+      const bytes = await ctx.api.agentBytes(`${path}/${kind}/download`, 2 << 20, opts);
+      const latest = await currentFile();
+      if (latest?.file_id !== file.file_id || latest.title !== file.title || latest.filename !== file.filename) {
+        return fail("The linked document changed during download. Read the current file again.", { kind });
+      }
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const receipt = { file, sha256, size_bytes: bytes.length };
+      if ((expected_title && expected_title !== file.title) || (expected_filename && expected_filename !== file.filename)) {
+        return fail("The linked document's title or filename differs from the confirmed draft.", receipt);
+      }
+      if (expected_sha256 && expected_sha256.toLowerCase() !== sha256) {
+        return fail("The downloaded bytes differ from the confirmed draft.", receipt);
+      }
+      return expected_sha256
+        ? ok("Verified the downloaded document against the draft.", receipt)
+        : ok("Read the linked Scenario document.", { ...receipt, content: bytes.toString("utf8") });
+    } catch (error) { return fail(String(error)); }
+  });
+
+  registerCheckedTool(server,
     "yaaif_agent_spec_file_put",
     {
       description:
-        "Store one customer markdown document on a Scenario as a file-registry item. Replaces the current file for that kind. Kinds: requirement_analysis, functional_spec, technical_spec, estimate_timeline.",
+        "Store one customer markdown document on a Scenario as a file-registry item. Writes only into an empty slot by default. Supply the reviewed expected_file_id to replace it. Kinds: requirement_analysis, functional_spec, technical_spec, estimate_timeline.",
       inputSchema: {
         spec_id: z.string(),
         kind: specFileKind,
+        create_only: z.literal(true).optional().describe("Require an empty slot. This is the default when expected_file_id is omitted."),
+        expected_file_id: z.string().trim().min(1).optional(),
         content: z.string(),
         title: z.string().optional(),
         filename: z.string().optional(),
+        expected_scope: reviewedScopeSchema.optional(),
       },
     },
-    async ({ spec_id, kind, content, title, filename }) => {
-      const body: Record<string, unknown> = { kind, content };
+    args => args.create_only && args.expected_file_id ? "Supply create_only or expected_file_id, not both." : undefined,
+    async ({ spec_id, kind, content, title, filename, expected_file_id, expected_scope }) => {
+      const body: Record<string, unknown> = { kind, content, ...(expected_file_id ? { expected_file_id } : { create_only: true }) };
       if (title !== undefined) body.title = title;
       if (filename !== undefined) body.filename = filename;
+      const draft_sha256 = createHash("sha256").update(content, "utf8").digest("hex");
+      let opts: Awaited<ReturnType<typeof pinnedRequestOptions>>;
+      try { opts = await pinnedRequestOptions(ctx, expected_scope); }
+      catch (error) { return fail(String(error)); }
+      const scope = reviewedScope(opts.expectedContext);
+      const verify = (fileId?: string) => clientToolCall(ctx.cfg.client.id, "yaaif_agent_spec_file_read", {
+        spec_id, kind, expected_scope: scope, expected_sha256: draft_sha256,
+        ...(title?.trim() && {expected_title: title.trim()}),
+        ...(filename !== undefined && {expected_filename: scenarioDocumentFilename(kind, filename)}),
+        ...(fileId && {expected_file_id: fileId}),
+      });
       try {
-        return ok("Stored scenario document.", {
-          file: await ctx.api.agentJSON("PUT", specPath(spec_id, "/files"), body),
-        });
+        const file = await ctx.api.agentJSON<{file_id: string}>("PUT", specPath(spec_id, `/files/${kind}/current`), body, {...opts, retryStaleSocket: false});
+        if (!file?.file_id) throw new Error("The upload response did not include the linked file ID.");
+        return ok("Stored scenario document.", {file, draft_sha256, expected_scope: scope, next_calls: [verify(file.file_id)]});
       } catch (e) {
-        return fail(String(e));
+        if (e instanceof ApiContextChangedError || (e instanceof ApiHttpError && e.status < 500 && e.status !== 408)) return fail(String(e));
+        return fail("Upload unconfirmed. Verify the document currently linked to this Scenario.", {
+          outcome: "unknown", spec_id, kind, draft_sha256, expected_scope: scope, next_calls: [verify()],
+        });
       }
     },
   );
@@ -1481,18 +1561,30 @@ export function registerSpecTools(server: McpServer, ctx: Ctx): void {
       inputSchema: {
         spec_id: z.string(),
         kind: specFileKind,
+        expected_file_id: z.string().trim().min(1),
+        expected_scope: reviewedScopeSchema.optional(),
       },
     },
-    async ({ spec_id, kind }) => {
+    async ({ spec_id, kind, expected_file_id, expected_scope }) => {
+      let opts: Awaited<ReturnType<typeof pinnedRequestOptions>>;
+      try { opts = await pinnedRequestOptions(ctx, expected_scope); }
+      catch (error) { return fail(String(error)); }
+      const scope = reviewedScope(opts.expectedContext);
+      const next_calls = [clientToolCall(ctx.cfg.client.id, "yaaif_agent_spec_file_read", {spec_id, kind, expected_absent: true, expected_scope: scope})];
       try {
         return ok("Removed scenario document.", {
           result: await ctx.api.agentJSON(
             "DELETE",
-            specPath(spec_id, `/files/${encodeURIComponent(kind)}`),
+            specPath(spec_id, `/files/${kind}/current?expected_file_id=${encodeURIComponent(expected_file_id)}`),
+            undefined, {...opts, retryStaleSocket: false},
           ),
+          expected_scope: scope, next_calls,
         });
       } catch (e) {
-        return fail(String(e));
+        if (e instanceof ApiContextChangedError || (e instanceof ApiHttpError && e.status < 500 && e.status !== 408)) return fail(String(e));
+        return fail("Unlink is unconfirmed. Check the current Scenario document before retrying.", {
+          outcome: "unknown", spec_id, kind, expected_file_id, expected_scope: scope, next_calls,
+        });
       }
     },
   );

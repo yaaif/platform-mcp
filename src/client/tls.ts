@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import tls from "node:tls";
+import { Readable } from "node:stream";
 import type { Config } from "../config.js";
 
 export type TlsMaterial = {
@@ -219,6 +220,7 @@ export type YaaifFetchInit = Omit<RequestInit, "body"> & {
   retries?: number;
   /** Disable even stale-socket retries for reviewed, non-repeatable mutations. */
   retryStaleSocket?: boolean;
+  streamResponse?: boolean;
 };
 
 // One keep-alive agent per TLS material. A new agent per request repeats the
@@ -263,7 +265,8 @@ function sleep(ms: number): Promise<void> {
  * fetch()-compatible helper that applies optional extra CA / client mTLS.
  * GET and HEAD retry briefly on gateway errors and connection resets, which is
  * what a service restart looks like. A reused keep-alive socket that the server
- * already closed is retried once for any method, because that request never ran.
+ * reset is retried once for any method unless the caller disables replay. The
+ * reset may occur after the server has received a write.
  */
 export async function yaaifFetch(input: string | URL, init: YaaifFetchInit = {}): Promise<Response> {
   const method = (init.method || "GET").toUpperCase();
@@ -325,24 +328,28 @@ async function yaaifFetchOnce(input: string | URL, init: YaaifFetchInit): Promis
         agent,
       },
       (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        res.on("end", () => {
-          const buf = Buffer.concat(chunks);
-          const rh = new Headers();
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v == null) continue;
-            rh.set(k, Array.isArray(v) ? v.join(", ") : String(v));
-          }
-          const status = res.statusCode ?? 0;
-          // Response rejects any body (even empty) for 101/204/205/304.
-          const body = [101, 204, 205, 304].includes(status) ? null : buf;
+        const rh = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v == null) continue;
+          rh.set(k, Array.isArray(v) ? v.join(", ") : String(v));
+        }
+        const status = res.statusCode ?? 0;
+        const hasBody = ![101, 204, 205, 304].includes(status);
+        const respond = (body: BodyInit | null) => {
           try {
-            resolve(new Response(body, { status, headers: rh }));
+            resolve(new Response(hasBody ? body : null, { status, headers: rh }));
           } catch (err) {
             reject(err);
           }
-        });
+        };
+        if (init.streamResponse) {
+          if (!hasBody) res.resume();
+          respond(hasBody ? Readable.toWeb(res) as ReadableStream<Uint8Array<ArrayBuffer>> : null);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () => respond(Buffer.concat(chunks)));
       },
     );
     req.on("error", (err: StaleSocketError) => {

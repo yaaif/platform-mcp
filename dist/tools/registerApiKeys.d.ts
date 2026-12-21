@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { Ctx } from "./ctx.js";
+import { type Ctx } from "./ctx.js";
 /** Env injected into MCP pods as process-level fallback (matches api-server / pkg/mcpplatformkey). */
 export declare const PLATFORM_API_KEY_ENV = "YAAIF_MCP_PLATFORM_API_KEY";
 /** Preferred binding header (avoids clobbering MCP inbound Authorization). */

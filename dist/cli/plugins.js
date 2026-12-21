@@ -4,6 +4,9 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { gt as versionIsNewer, valid as validVersion } from "semver";
+import { clientDescriptor, loadConfig } from "../config.js";
+import { launcherPackage } from "../pluginContract.cjs";
 import { collectInstallHealth, cursorPluginDest, readPluginVersion, resolveMcpJsonPath, runInstall, verifyInstall, } from "../lib/pluginInstall.js";
 const execFileAsync = promisify(execFile);
 export const PLUGIN_CLIENTS = ["cursor", "claude", "codex", "vscode", "intellij", "opencode"];
@@ -26,7 +29,7 @@ export async function pluginCatalog() {
     return PLUGIN_CLIENTS.map((client) => ({
         client,
         plugin_version: contract.pluginVersions[client] ?? null,
-        mcp_package: contract.mcpPackage,
+        mcp_package: launcherPackage(client),
         native_update: nativeUpdateInstruction(client),
     }));
 }
@@ -40,7 +43,8 @@ async function sourceVersion(client, root) {
         return String((await readJson(join(root, ".claude-plugin", "plugin.json"))).version ?? "");
     }
     if (client === "codex") {
-        return String((await readJson(join(root, "plugins", "yaaif-platform", ".codex-plugin", "plugin.json"))).version ?? "");
+        const nested = join(root, "plugins", "yaaif-platform", ".codex-plugin", "plugin.json");
+        return String((await readJson(existsSync(nested) ? nested : join(root, ".codex-plugin", "plugin.json"))).version ?? "");
     }
     if (client === "vscode")
         return String((await readJson(join(root, "package.json"))).version ?? "");
@@ -50,7 +54,8 @@ async function sourceVersion(client, root) {
     }
     return "";
 }
-async function sourcePin(client, root) {
+async function legacyNativeSourcePin(client, root) {
+    // Older native plugin checkouts embed the launcher in source.
     let path = "";
     if (client === "vscode")
         path = join(root, "src", "extension.ts");
@@ -63,9 +68,13 @@ async function sourcePin(client, root) {
 }
 export async function checkPlugin(options) {
     const contract = await loadPluginContract();
-    const root = options.pluginSrc
-        ? resolve(options.pluginSrc)
-        : options.client === "cursor" ? cursorPluginDest() : undefined;
+    const expectedPackage = launcherPackage(options.client);
+    let root = options.pluginSrc && resolve(options.pluginSrc);
+    if (!root && options.client === "cursor")
+        root = cursorPluginDest();
+    if (!root && (options.client === "claude" || options.client === "codex")) {
+        root = join(loadConfig(clientDescriptor(options.client)).stateHome, "plugin");
+    }
     const checks = [];
     let version = "";
     let mcpPackage = "";
@@ -84,25 +93,25 @@ export async function checkPlugin(options) {
             ok: version === contract.pluginVersions[options.client],
             detail: { actual: version || "unknown", expected: contract.pluginVersions[options.client] ?? null },
         });
-        if (["cursor", "claude", "codex"].includes(options.client)) {
-            const mcpPath = resolveMcpJsonPath(options.client, root);
+        const nativeEntryPath = options.client === "vscode" ? join(root, "src", "mcp-entry.json")
+            : options.client === "intellij" ? join(root, "src", "main", "resources", "mcp-entry.json") : undefined;
+        if (nativeEntryPath && !existsSync(nativeEntryPath)) {
+            mcpPackage = await legacyNativeSourcePin(options.client, root);
+            checks.push({ name: "mcp_package_pin", ok: mcpPackage === expectedPackage, detail: { actual: mcpPackage, expected: expectedPackage } });
+            checks.push(...collectInstallHealth({ client: options.client }));
+        }
+        else {
+            const mcpPath = nativeEntryPath ?? resolveMcpJsonPath(options.client, root);
             const mcp = await readJson(mcpPath);
-            const entry = mcp.mcpServers?.yaaif;
-            mcpPackage = entry?.args?.find((arg) => arg.startsWith("@yaaif/platform-mcp@")) ?? "";
-            checks.push({
-                name: "mcp_package_pin",
-                ok: mcpPackage === contract.mcpPackage || (options.client === "cursor" && Boolean(entry?.command && entry.command !== "npx")),
-                detail: { actual: mcpPackage || "absolute/offline launch", expected: contract.mcpPackage },
-            });
+            const entry = (nativeEntryPath ? mcp : mcp.mcpServers?.yaaif);
+            if (entry?.command === "npx") {
+                mcpPackage = entry.args?.find((arg) => arg.startsWith("@yaaif/platform-mcp@")) ?? "";
+                checks.push({ name: "mcp_package_pin", ok: mcpPackage === expectedPackage, detail: { actual: mcpPackage, expected: expectedPackage } });
+            }
             if (options.client === "cursor")
                 checks.push(...await verifyInstall({ client: options.client, cursorDest: root }));
             else
                 checks.push(...collectInstallHealth({ client: options.client, mcpJsonPath: mcpPath }));
-        }
-        else if (options.client === "vscode" || options.client === "intellij") {
-            mcpPackage = await sourcePin(options.client, root);
-            checks.push({ name: "mcp_package_pin", ok: mcpPackage === contract.mcpPackage, detail: { actual: mcpPackage, expected: contract.mcpPackage } });
-            checks.push(...collectInstallHealth({ client: options.client }));
         }
     }
     else {
@@ -113,13 +122,20 @@ export async function checkPlugin(options) {
         });
     }
     let latest;
-    if (options.online) {
+    const pinnedVersion = mcpPackage.slice("@yaaif/platform-mcp@".length);
+    if (options.online && validVersion(pinnedVersion) === pinnedVersion) {
         try {
-            latest = (await execFileAsync("npm", ["view", "@yaaif/platform-mcp", "version"], { timeout: 20_000 })).stdout.trim();
-            checks.push({ name: "npm_latest", ok: latest === contract.bridgeVersion, detail: { latest, prepared: contract.bridgeVersion } });
+            const { stdout } = await execFileAsync("npm", ["view", mcpPackage, "version", "dist-tags.latest", "--json"], { timeout: 20_000 });
+            const metadata = JSON.parse(stdout);
+            latest = metadata["dist-tags.latest"];
+            checks.push({
+                name: "npm_published",
+                ok: mcpPackage === `@yaaif/platform-mcp@${metadata.version}`,
+                detail: { package: mcpPackage, latest, update_available: !!latest && versionIsNewer(latest, metadata.version) },
+            });
         }
         catch (error) {
-            checks.push({ name: "npm_latest", ok: false, detail: { error: String(error) } });
+            checks.push({ name: "npm_published", ok: false, detail: { package: mcpPackage, error: String(error) } });
         }
     }
     return {

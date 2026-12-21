@@ -6,6 +6,7 @@ import { yaaifFetch } from "../client/tls.js";
 import type { Config } from "../config.js";
 import { renderLoginCallbackPage } from "./callbackPage.js";
 import { beginLogin, readEpoch, revokeLogin } from "./epoch.js";
+import { requestContext, sameContext, type RequestContext } from "./context.js";
 import { SessionStore, type Session, type TokenSet } from "./store.js";
 import { DeviceLoginError, DeviceStateStore, finishDeviceState, withAuthLock, type DeviceState } from "./deviceState.js";
 export { DeviceLoginError } from "./deviceState.js";
@@ -159,6 +160,7 @@ export class DeviceLoginCancelledError extends Error {
 
 export class AuthClient {
   private deviceTimer?: ReturnType<typeof setTimeout>;
+  private readonly activeDevicePolls = new Set<Promise<void>>();
   private deviceGeneration = 0;
   private deviceScope?: string;
   private deviceAbort?: AbortController;
@@ -351,11 +353,13 @@ export class AuthClient {
       profileId: this.cfg.activeProfileId || undefined, tenantId: this.cfg.defaultTenantId || undefined, store };
   }
 
-  stopDevicePolling(): void {
+  /** Cancel immediately and resolve once outstanding polls have released their locks. */
+  async stopDevicePolling(): Promise<void> {
     this.deviceGeneration++;
     clearTimeout(this.deviceTimer);
     this.deviceTimer = undefined;
     this.deviceAbort?.abort();
+    await Promise.all(this.activeDevicePolls);
   }
 
   /** Resume a persisted attempt without ever starting a new authorization. */
@@ -482,7 +486,7 @@ export class AuthClient {
     const timer = setTimeout(() => {
       this.deviceTarget();
       // Keep the timer marked occupied until this tick finishes.
-      void this.pollDeviceOnce(target, generation).then((next) => {
+      const poll = this.pollDeviceOnce(target, generation).then((next) => {
         if (this.deviceTimer === timer) this.deviceTimer = undefined;
         if (generation === this.deviceGeneration && next?.status === "pending") this.scheduleDevicePoll(target, next);
       }).catch((error: unknown) => {
@@ -494,7 +498,10 @@ export class AuthClient {
         }
         console.error("Device sign-in could not access its persisted state; check storage/lock permissions.");
         // Surface the error on the next tool call; never replace its code.
+      }).finally(() => {
+        this.activeDevicePolls.delete(poll);
       });
+      this.activeDevicePolls.add(poll);
     }, Math.max(1, Math.min(state.next_poll_at, state.expires_at) - Date.now()));
     this.deviceTimer = timer;
     timer.unref();
@@ -607,27 +614,40 @@ export class AuthClient {
 
   async setTenant(tenantId: string, tenantName?: string): Promise<Session> {
     return this.updateSession((session) => {
+      if (requestContext(this.cfg, session).tenant !== tenantId.trim()) {
+        delete session.dev_session_id;
+        delete session.dev_agent_id;
+        delete session.dev_session_context;
+        delete session.tenant_name;
+      }
       session.tenant_id = tenantId.trim();
       if (tenantName) session.tenant_name = tenantName.trim();
     });
   }
 
-  async patchSession(patch: Partial<Pick<Session, "dev_session_id" | "dev_agent_id" | "tenant_id" | "tenant_name">>): Promise<Session> {
-    return this.updateSession((session) => {
-      for (const key of ["dev_session_id", "dev_agent_id", "tenant_id", "tenant_name"] as const) {
-        if (patch[key] !== undefined) session[key] = patch[key];
-      }
-    });
+  async saveDevSession(expected: RequestContext, sessionId: string, agentId?: string): Promise<Session> {
+    return this.updateSession(session => {
+      session.dev_session_context = expected;
+      session.dev_session_id = sessionId;
+      session.dev_agent_id = agentId;
+    }, expected);
   }
 
-  private async updateSession(update: (session: Session) => void): Promise<Session> {
+  private async updateSession(update: (session: Session) => void, expected?: RequestContext): Promise<Session> {
     const target = this.deviceTarget();
     return withAuthLock(target.store, async (assertOwned) => {
       const session = await target.store.load();
       if (!session?.tokens.access_token) throw new ReauthRequiredError("not authenticated; call yaaif_login_device");
       this.assertIssuerMatch(session);
+      const check = () => {
+        assertOwned();
+        if (this.store.path !== target.store.path || (expected && !sameContext(expected, requestContext(this.cfg, session)))) {
+          throw new Error("Authoring context changed. Select the active tenant and retry.");
+        }
+      };
+      check();
       update(session);
-      await target.store.save(session, assertOwned);
+      await target.store.save(session, check);
       return session;
     });
   }

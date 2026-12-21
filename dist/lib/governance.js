@@ -3,9 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile, open, unlink, } from "node:fs/promises";
 import { join } from "node:path";
 const id = z.string().trim().min(1).max(200);
-const object = z.record(z.unknown());
+const object = z.record(z.string(), z.unknown());
 const channel = z.enum(["chat", "ambient", "desktop", "email"]);
-const defaults = z.record(channel, object);
+const defaults = z.partialRecord(channel, object);
 const policyFields = {
     name: id.optional(),
     description: z.string().max(10000).optional(),

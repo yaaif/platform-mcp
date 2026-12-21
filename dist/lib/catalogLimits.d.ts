@@ -8,10 +8,19 @@ export declare function appendClampedLimit(params: URLSearchParams, limit: numbe
 export type McpToolsPage = {
     items?: Array<{
         name?: string;
+        server_name?: string;
+        id?: string;
     }>;
-    pagination?: {
-        has_more?: boolean;
-        next_offset?: number;
-    };
+    pagination?: PageInfo;
 };
-export declare function listAllMcpToolNames(getJSON: (path: string) => Promise<McpToolsPage>): Promise<string[]>;
+export type CatalogNames = {
+    names: string[];
+    error?: string;
+};
+export declare function readMcpCatalog(catalog: "tools" | "servers", getJSON: (path: string) => Promise<McpToolsPage>): Promise<CatalogNames>;
+export type PageInfo = {
+    has_more?: boolean;
+    next_offset?: number;
+};
+/** Return the next offset, or null when all rows have been read. */
+export declare function nextPageOffset(page: PageInfo | undefined, offset: number, count: number, limit: number): number | null;

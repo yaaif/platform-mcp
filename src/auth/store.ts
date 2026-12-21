@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import type { RequestContext } from "./context.js";
 import { sessionAllowed } from "./epoch.js";
 
 export type TokenSet = {
@@ -27,6 +28,7 @@ export type Session = {
   oidc_authority?: string;
   /** Short-lived authoring session for files_* / state local tools. */
   dev_session_id?: string;
+  dev_session_context?: RequestContext;
   /** Optional agent id used with the authoring session. */
   dev_agent_id?: string;
 };

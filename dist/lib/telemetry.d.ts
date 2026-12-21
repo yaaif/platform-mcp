@@ -8,6 +8,8 @@ export declare class TelemetryStore {
     readonly path: string;
     constructor(stateHome: string);
     load(): Promise<TelemetryState>;
+    private withWriteLock;
+    private write;
     save(state: TelemetryState): Promise<void>;
     setEnabled(enabled: boolean): Promise<TelemetryState>;
     increment(name: string, by?: number): Promise<void>;

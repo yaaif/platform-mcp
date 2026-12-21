@@ -1,8 +1,8 @@
 import { access, cp, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, existsSync, readFileSync, statSync } from "node:fs";
 import { constants as fsConstants } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { clientDescriptor, loadConfig, parseBridgeClient } from "../config.js";
 import { runInstallerSetup } from "./installerSetup.js";
@@ -14,6 +14,7 @@ import { captureFileBackup, restoreFileBackup, restoreIntellijPlugin, restoreSta
 import { stageStableBridge, stableBridgePath } from "./stableBridge.js";
 import { execFileSync } from "node:child_process";
 import { MCP_PACKAGE_PIN, PACKAGE_VERSION } from "../version.js";
+import { launcherPackage } from "../pluginContract.cjs";
 export { MCP_PACKAGE_PIN };
 export const CURSOR_MCP_ENV = {
     YAAIF_PLATFORM_PROFILE: "${YAAIF_PLATFORM_PROFILE}",
@@ -175,7 +176,7 @@ export function buildMcpServerEntry(opts) {
         }
         : {
             command: "npx",
-            args: ["-y", MCP_PACKAGE_PIN, "--client", opts.client],
+            args: ["-y", launcherPackage(opts.client), "--client", opts.client],
         };
     if (env && Object.keys(env).length > 0)
         entry.env = env;
@@ -334,7 +335,8 @@ export function mcpLaunchCheck(client, mcpPath) {
     }
     try {
         const doc = JSON.parse(readFileSync(mcpPath, "utf8"));
-        const entry = doc.mcpServers?.yaaif;
+        // Native IDEs copy a single server entry from a packaged JSON resource.
+        const entry = doc.mcpServers?.yaaif ?? ((client === "vscode" || client === "intellij") ? doc : undefined);
         if (!entry?.command) {
             return { name: "mcp_launch", ok: false, detail: { mcpPath, hint: "mcpServers.yaaif.command missing" } };
         }
@@ -353,17 +355,21 @@ export function mcpLaunchCheck(client, mcpPath) {
                 },
             };
         }
-        const commandOk = existsSync(entry.command);
         const cli = entry.args?.[0] ?? "";
-        const cliOk = !cli || existsSync(cli);
+        const valid = isAbsolute(entry.command) && isAbsolute(cli)
+            && statSync(entry.command).isFile() && statSync(cli).isFile();
+        if (valid) {
+            accessSync(entry.command, fsConstants.X_OK);
+            accessSync(cli, fsConstants.R_OK);
+        }
         return {
             name: "mcp_launch",
-            ok: commandOk && cliOk,
+            ok: valid,
             detail: {
                 mcpPath,
                 command: entry.command,
                 cli,
-                hint: commandOk && cliOk ? undefined : "Launch command or CLI path is missing on disk",
+                hint: valid ? undefined : "Provide absolute paths to the executable and the bridge file",
             },
         };
     }

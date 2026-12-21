@@ -1,4 +1,5 @@
 import type { Config } from "../config.js";
+import { type RequestContext } from "./context.js";
 import { SessionStore, type Session } from "./store.js";
 export { DeviceLoginError } from "./deviceState.js";
 /** Browser sign-in needs a browser on this machine; OpenCode runs on a server. */
@@ -36,6 +37,7 @@ export declare class AuthClient {
     private readonly cfg;
     private profileStore;
     private deviceTimer?;
+    private readonly activeDevicePolls;
     private deviceGeneration;
     private deviceScope?;
     private deviceAbort?;
@@ -66,7 +68,8 @@ export declare class AuthClient {
      * can show the code. Pass wait=true for blocking CI flows.
      */
     private deviceTarget;
-    stopDevicePolling(): void;
+    /** Cancel immediately and resolve once outstanding polls have released their locks. */
+    stopDevicePolling(): Promise<void>;
     /** Resume a persisted attempt without ever starting a new authorization. */
     resumeDeviceLogin(): Promise<void>;
     deviceLoginStatus(): Promise<Record<string, unknown> | undefined>;
@@ -95,7 +98,7 @@ export declare class AuthClient {
     }>;
     session(): Promise<Session | null>;
     setTenant(tenantId: string, tenantName?: string): Promise<Session>;
-    patchSession(patch: Partial<Pick<Session, "dev_session_id" | "dev_agent_id" | "tenant_id" | "tenant_name">>): Promise<Session>;
+    saveDevSession(expected: RequestContext, sessionId: string, agentId?: string): Promise<Session>;
     private updateSession;
     accessToken(): Promise<{
         token: string;

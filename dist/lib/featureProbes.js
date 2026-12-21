@@ -23,6 +23,12 @@ const DEFINITIONS = {
         permission: "agent.memory.read",
         unavailableHint: "Upgrade api-server so Wiki APIs are available.",
     },
+    mcp_source: {
+        service: "api",
+        path: "/api/mcp-source-settings",
+        permission: "deployment.mcp_source.read",
+        unavailableHint: "Upgrade api-server and deployment-service to use managed MCP source.",
+    },
     platform_updates: {
         service: "api",
         path: "/api/platform-updates/status",

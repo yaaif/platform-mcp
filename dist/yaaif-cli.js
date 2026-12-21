@@ -208,7 +208,10 @@ async function runCatalog(command, argv, global) {
         return await withMcp(async (mcp) => await invoke(mcp, "yaaif_catalog_overview", {}, global));
     }
     const action = argv[0];
-    const args = parseArgs(argv.slice(1), { strings: ["--q", "--status", "--limit", "--agent-type"] });
+    const catalogOptions = ["--q", "--status", "--limit", "--agent-type"];
+    if (command === "agents" && action === "list")
+        catalogOptions.push("--offset");
+    const args = parseArgs(argv.slice(1), { strings: catalogOptions });
     let tool = "";
     const toolArgs = commonCatalogArgs(args);
     if (command === "agents")
@@ -246,6 +249,12 @@ async function runCatalog(command, argv, global) {
             toolArgs.skill_id = id;
         if (command === "specs")
             toolArgs.spec_id = id;
+    }
+    if (args.values.has("--offset")) {
+        const value = args.values.get("--offset");
+        if (!/^\d+$/.test(value) || Number(value) > 100000)
+            throw new Error("--offset must be an integer between 0 and 100000");
+        toolArgs.offset = Number(value);
     }
     if (command === "agents" && args.values.get("--agent-type"))
         toolArgs.agent_type = args.values.get("--agent-type");
@@ -311,9 +320,9 @@ async function runKnowledge(command, argv, global) {
 }
 async function runCopy(argv, global) {
     const resource = argv[0];
-    const specId = required(argv[1], `${resource === "skill" ? "skill" : "Scenario"} id is required`);
-    const args = parseArgs(argv.slice(2), {
-        strings: ["--from", "--to", "--new-slug", "--new-id", "--new-name", "--new-endpoint", "--ambient-agent-id", "--workflow-agent-id", "--agents", "--ambient-agents", "--workflows", "--mcp-servers", "--skills", "--scenarios", "--revision"],
+    const specId = resource === "catalog" ? "" : required(argv[1], `${resource === "skill" ? "skill" : "Scenario"} id is required`);
+    const args = parseArgs(argv.slice(resource === "catalog" ? 1 : 2), {
+        strings: ["--resume-from", "--from", "--to", "--new-slug", "--destination-slug", "--new-id", "--resume-token", "--recover-creation-id", "--creation-operation-id", "--skill-creation-ids", "--scenario-creation-ids", "--new-name", "--new-endpoint", "--ambient-agent-id", "--workflow-agent-id", "--agents", "--ambient-agents", "--workflows", "--mcp-servers", "--skills", "--scenarios", "--refresh-unattempted-scenarios", "--revision", "--scenario-revisions", "--scenario-reviews", "--child-workflow-ids", "--expected-review", "--agent-reviews", "--ambient-reviews", "--skill-reviews", "--mcp-server-reviews", "--verify-destination-id", "--skip-failed", "--file-trigger-targets", "--caller-agent-ids", "--workflow-operation-ids", "--operation-id"],
         booleans: ["--dry-run", "--yes"],
     });
     if (args.flags.has("--dry-run") && args.flags.has("--yes"))
@@ -326,14 +335,29 @@ async function runCopy(argv, global) {
         return await withMcp(async (mcp) => await invoke(mcp, "yaaif_catalog_copy", {
             source_profile_id: source,
             destination_profile_id: destination,
+            resume_from: args.values.has("--resume-from") ? await readToolArguments("@" + args.values.get("--resume-from")) : undefined,
+            workflow_operation_ids: args.values.has("--workflow-operation-ids") ? await readToolArguments(args.values.get("--workflow-operation-ids")) : undefined,
+            skip_failed: list("--skip-failed"),
             mcp_servers: list("--mcp-servers"),
             skills: list("--skills"),
             agents: list("--agents"),
             ambient_agents: list("--ambient-agents"),
             workflows: list("--workflows"),
             scenarios: list("--scenarios"),
+            refresh_unattempted_scenarios: list("--refresh-unattempted-scenarios"),
+            skill_creation_ids: args.values.has("--skill-creation-ids") ? await readToolArguments(args.values.get("--skill-creation-ids")) : undefined,
+            skill_reviews: args.values.has("--skill-reviews") ? await readToolArguments(args.values.get("--skill-reviews")) : undefined,
+            mcp_server_reviews: args.values.has("--mcp-server-reviews") ? await readToolArguments(args.values.get("--mcp-server-reviews")) : undefined,
+            agent_reviews: args.values.has("--agent-reviews") ? await readToolArguments(args.values.get("--agent-reviews")) : undefined,
+            ambient_reviews: args.values.has("--ambient-reviews") ? await readToolArguments(args.values.get("--ambient-reviews")) : undefined,
+            scenario_reviews: args.values.has("--scenario-reviews") ? await readToolArguments(args.values.get("--scenario-reviews")) : undefined,
+            scenario_creation_ids: args.values.has("--scenario-creation-ids") ? await readToolArguments(args.values.get("--scenario-creation-ids")) : undefined,
+            scenario_revisions: args.values.has("--scenario-revisions") ? await readToolArguments(args.values.get("--scenario-revisions")) : undefined,
             workflow_agent_id: args.values.get("--workflow-agent-id"),
             ambient_agent_id: args.values.get("--ambient-agent-id"),
+            file_trigger_targets: args.values.has("--file-trigger-targets") ? await readToolArguments(args.values.get("--file-trigger-targets")) : undefined,
+            caller_agent_ids: args.values.has("--caller-agent-ids") ? await readToolArguments(args.values.get("--caller-agent-ids")) : undefined,
+            child_workflow_ids: args.values.has("--child-workflow-ids") ? await readToolArguments(args.values.get("--child-workflow-ids")) : undefined,
             dry_run: !args.flags.has("--yes"),
             confirm: args.flags.has("--yes"),
         }, global));
@@ -343,6 +367,7 @@ async function runCopy(argv, global) {
             source_profile_id: source,
             destination_profile_id: destination,
             agent_id: specId,
+            expected_review: args.values.has("--expected-review") ? await readToolArguments(args.values.get("--expected-review")) : undefined,
             new_name: args.values.get("--new-name"),
             dry_run: !args.flags.has("--yes"),
             confirm: args.flags.has("--yes"),
@@ -355,6 +380,8 @@ async function runCopy(argv, global) {
             server_id: specId,
             new_name: args.values.get("--new-name"),
             new_endpoint: args.values.get("--new-endpoint"),
+            expected_review: args.values.has("--expected-review") ? await readToolArguments(args.values.get("--expected-review")) : undefined,
+            verify_destination_id: args.values.get("--verify-destination-id"),
             dry_run: !args.flags.has("--yes"),
             confirm: args.flags.has("--yes"),
         }, global));
@@ -364,8 +391,13 @@ async function runCopy(argv, global) {
             source_profile_id: source,
             destination_profile_id: destination,
             workflow_id: specId,
+            operation_id: args.values.get("--operation-id"),
+            expected_review: args.values.has("--expected-review") ? await readToolArguments(args.values.get("--expected-review")) : undefined,
             new_name: args.values.get("--new-name"),
             ambient_agent_id: args.values.get("--ambient-agent-id"),
+            file_trigger_targets: args.values.has("--file-trigger-targets") ? await readToolArguments(args.values.get("--file-trigger-targets")) : undefined,
+            caller_agent_ids: args.values.has("--caller-agent-ids") ? await readToolArguments(args.values.get("--caller-agent-ids")) : undefined,
+            child_workflow_ids: args.values.has("--child-workflow-ids") ? await readToolArguments(args.values.get("--child-workflow-ids")) : undefined,
             dry_run: !args.flags.has("--yes"),
             confirm: args.flags.has("--yes"),
         }, global));
@@ -375,7 +407,11 @@ async function runCopy(argv, global) {
             source_profile_id: source,
             destination_profile_id: destination,
             skill_id: specId,
+            expected_review: args.values.has("--expected-review") ? await readToolArguments(args.values.get("--expected-review")) : undefined,
             new_skill_id: args.values.get("--new-id"),
+            resume_token: args.values.get("--resume-token"),
+            recover_creation_id: args.values.get("--recover-creation-id"),
+            creation_operation_id: args.values.get("--creation-operation-id"),
             dry_run: !args.flags.has("--yes"),
             confirm: args.flags.has("--yes"),
         }, global));
@@ -387,7 +423,12 @@ async function runCopy(argv, global) {
         destination_profile_id: destination,
         spec_id: specId,
         revision,
+        expected_review: args.values.has("--expected-review") ? await readToolArguments(args.values.get("--expected-review")) : undefined,
         new_slug: args.values.get("--new-slug"),
+        destination_slug: args.values.get("--destination-slug"),
+        creation_operation_id: args.values.get("--creation-operation-id"),
+        recover_creation_id: args.values.get("--recover-creation-id"),
+        verify_destination_id: args.values.get("--verify-destination-id"),
         dry_run: !args.flags.has("--yes"),
         confirm: args.flags.has("--yes"),
     }, global));

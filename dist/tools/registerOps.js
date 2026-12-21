@@ -1,6 +1,22 @@
+import { clientToolCall } from "./opencodeRouters.js";
 import { z } from "zod";
+import { pinnedRequestOptions } from "./ctx.js";
+import { ApiContextChangedError, ApiHttpError } from "../client/http.js";
 import { fail, ok } from "./helpers.js";
 import { appendClampedLimit } from "../lib/catalogLimits.js";
+function approvalWriteFailure(ctx, taskId, step, error, claimed = false) {
+    let outcome = "unknown";
+    if (error instanceof ApiContextChangedError)
+        outcome = "not_submitted";
+    else if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500 && error.status !== 408)
+        outcome = "rejected";
+    const message = step === "claim" ? "The claim was not confirmed. No decision was submitted." :
+        claimed ? "The claim succeeded. Check the task for the decision outcome." : "Check the task for the decision outcome.";
+    return fail(message, {
+        task_id: taskId, failed_step: step, outcome, ...(claimed && { partial_success: true }), detail: String(error).slice(0, 300),
+        next_calls: [clientToolCall(ctx.cfg.client.id, "yaaif_approval_task_status", { task_id: taskId })],
+    });
+}
 export function registerOpsTools(server, ctx) {
     const decisionBody = {
         note: z.string().optional(),
@@ -101,37 +117,71 @@ export function registerOpsTools(server, ctx) {
     }, async ({ task_id }) => {
         try {
             return ok(`Claimed task ${task_id}.`, {
-                result: await ctx.api.approvalJSON("POST", `/api/approval/tasks/${encodeURIComponent(task_id)}/claim`),
+                result: await ctx.api.approvalJSON("POST", `/api/approval/tasks/${encodeURIComponent(task_id)}/claim`, undefined, { retryStaleSocket: false }),
             });
         }
         catch (e) {
-            return fail(String(e));
+            return approvalWriteFailure(ctx, task_id, "claim", e);
+        }
+    });
+    server.registerTool("yaaif_approval_task_status", {
+        description: "Read the current status of one approval task visible in the caller's inbox, including historical tasks.",
+        annotations: { readOnlyHint: true },
+        inputSchema: { task_id: z.string().min(1) },
+    }, async ({ task_id }) => {
+        try {
+            const params = new URLSearchParams({ ids: task_id, status_scope: "all" });
+            const page = await ctx.api.approvalJSON("GET", `/api/approval/inbox/tasks?${params}`);
+            const task = page.items.find(item => item.id === task_id);
+            return task ? ok(`Approval task is ${task.status}.`, { task })
+                : fail("Task is absent from the visible inbox. Its decision status is unknown.", { task_id });
+        }
+        catch (error) {
+            return fail(String(error));
         }
     });
     server.registerTool("yaaif_approval_task_decide", {
         description: "Decide an approval task (approve|reject|request_clarification|send_back).",
         inputSchema: {
             task_id: z.string(),
-            decision: z.string(),
+            decision: z.string().trim().toLowerCase().pipe(z.enum(["approve", "reject", "request_clarification", "send_back"])),
+            selection: z.string().optional().describe("The user-selected value requested by this approval task."),
             comment: z.string().optional(),
             channel: z.string().optional(),
             idempotency_key: z.string().optional(),
-            claim_first: z.boolean().optional(),
+            claim_first: z.boolean().optional().describe("Require a successful claim before submitting the decision."),
         },
-    }, async ({ task_id, decision, comment, channel, idempotency_key, claim_first }) => {
+    }, async ({ task_id, decision, selection, comment, channel, idempotency_key, claim_first }) => {
+        let claimed = false;
+        let request;
+        try {
+            request = { ...await pinnedRequestOptions(ctx), retryStaleSocket: false };
+        }
+        catch (error) {
+            return fail(String(error));
+        }
         try {
             if (claim_first) {
                 try {
-                    await ctx.api.approvalJSON("POST", `/api/approval/tasks/${encodeURIComponent(task_id)}/claim`);
+                    await ctx.api.approvalJSON("POST", `/api/approval/tasks/${encodeURIComponent(task_id)}/claim`, undefined, request);
+                    claimed = true;
                 }
-                catch { /* may already be claimed */ }
+                catch (error) {
+                    return approvalWriteFailure(ctx, task_id, "claim", error);
+                }
             }
-            return ok(`Decision ${decision} on task ${task_id}.`, {
-                result: await ctx.api.approvalJSON("POST", `/api/approval/tasks/${encodeURIComponent(task_id)}/decide`, { decision, comment, channel: channel || "admin", idempotency_key }),
-            });
+            let accepted = false;
+            const result = await ctx.api.approvalJSON("POST", `/api/approval/tasks/${encodeURIComponent(task_id)}/decide`, { decision, ...(selection !== undefined ? { selection } : {}), comment, channel: channel || "admin", idempotency_key }, { ...request, onResponse: response => { accepted = response.status === 202; } });
+            if (accepted || result?.code === "approval_input_verifying" || result?.status === "accepted") {
+                return ok("Decision submitted. Check the task status before reporting an outcome.", {
+                    pending: true, task_id, result,
+                    next_calls: [clientToolCall(ctx.cfg.client.id, "yaaif_approval_task_status", { task_id })],
+                });
+            }
+            return ok(`Decision ${decision} on task ${task_id}.`, { result });
         }
-        catch (e) {
-            return fail(String(e));
+        catch (error) {
+            return approvalWriteFailure(ctx, task_id, "decide", error, claimed);
         }
     });
 }

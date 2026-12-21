@@ -59,6 +59,7 @@ test("a code shown with a short timeout_ms is still collected when the user appr
     assert.equal(done.user_code, first.user_code);
     assert.equal(kc.state.starts, 1, "no second code was started");
   } finally {
+    await auth.stopDevicePolling();
     await kc.close();
     await rm(home, { recursive: true, force: true });
   }
@@ -77,6 +78,7 @@ test("a wait that runs out reports the same code pending instead of abandoning i
     assert.equal(done.user_code, waited.user_code);
     assert.equal(kc.state.starts, 1);
   } finally {
+    await auth.stopDevicePolling();
     await kc.close();
     await rm(home, { recursive: true, force: true });
   }
@@ -101,6 +103,7 @@ test("a profile switch stops the old login: it saves nothing and logs no failure
     assert.equal(kc.state.polls, polls, "the old poll stopped");
   } finally {
     console.error = saved;
+    await auth.stopDevicePolling();
     await kc.close();
     await rm(home, { recursive: true, force: true });
   }
@@ -148,6 +151,7 @@ test("an approved code saves to the profile it was started for", async () => {
     assert.equal(saved?.oidc_authority, kc.authority);
     assert.equal(cfg.activeProfileId, "hosted-com");
   } finally {
+    await auth.stopDevicePolling();
     await kc.close();
     await rm(home, { recursive: true, force: true });
   }
@@ -166,6 +170,7 @@ test("re-selecting the active profile keeps the code the user is approving", asy
     assert.equal(kc.state.starts, 1, "no new code");
     assert.equal((await auth.session())?.tokens.access_token, "at");
   } finally {
+    await auth.stopDevicePolling();
     await kc.close();
     await rm(home, { recursive: true, force: true });
   }

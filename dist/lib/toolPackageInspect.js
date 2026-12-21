@@ -33,15 +33,21 @@ export function normalizeToolPackagePlatform(raw) {
     switch ((raw || "").trim().toLowerCase()) {
         case "windows":
         case "win":
+        case "window":
         case "win32":
         case "win64":
             return "windows";
         case "macos":
         case "mac":
         case "darwin":
+        case "mac-os":
+        case "mac_os":
+        case "macosx":
         case "osx":
             return "macos";
         case "linux":
+        case "gnu/linux":
+        case "gnu-linux":
         case "ubuntu":
         case "debian":
             return "linux";
@@ -197,6 +203,8 @@ export function buildToolPackageArchive(inspected) {
     const wrap = inspected.artifact.wrap_file;
     const platform = inspected.artifact.platform;
     const key = inspected.launch.tool_key || "tool-package";
+    // Retrying an upload must reproduce the original archive digest for unchanged source.
+    const zipDate = new Date(1980, 0, 1);
     if (wrap && existsSync(wrap) && statSync(wrap).isFile()) {
         const ext = extname(wrap).toLowerCase();
         if (ext === ".zip" || ext === ".tar" || wrap.toLowerCase().endsWith(".tar.gz") || ext === ".tgz") {
@@ -212,7 +220,7 @@ export function buildToolPackageArchive(inspected) {
             };
         }
         const name = inspected.artifact.entrypoint || basename(wrap);
-        const zip = buildZip([{ name, data: readFileSync(wrap) }]);
+        const zip = buildZip([{ name, data: readFileSync(wrap), date: zipDate }]);
         return {
             buffer: zip,
             file_name: `${key}-${platform}.zip`,
@@ -226,6 +234,7 @@ export function buildToolPackageArchive(inspected) {
     const files = listPackableFiles(inspected.source_dir, { includeDist: false });
     const entries = files.map((rel) => ({
         name: rel,
+        date: zipDate,
         data: readFileSync(join(inspected.source_dir, rel)),
     }));
     return {

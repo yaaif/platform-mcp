@@ -41,7 +41,14 @@ test("capability collection checks every feature without writes", async () => {
     },
   } as unknown as ApiClient;
   const result = await collectFeatureCapabilities(api);
-  assert.equal(calls.length, 5);
+  assert.deepEqual(calls.sort(), [
+    "/api/agent-specs?limit=1",
+    "/api/agents?limit=1",
+    "/api/credentials?limit=1",
+    "/api/mcp-source-settings",
+    "/api/platform-updates/status",
+    "/api/wiki/pages?limit=1",
+  ]);
   assert.equal(result.all_supported, true);
   assert.equal(result.all_accessible, false);
   assert.equal(result.features.scenarios.status, "permission_denied");

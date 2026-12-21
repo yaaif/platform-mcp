@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pluginContract } from "../pluginContract.cjs";
 import {
   MCP_PACKAGE_PIN,
   assertCursorPluginSrc,
@@ -34,6 +35,8 @@ import {
   resolveMcpJsonPath,
   shouldCopyPluginPath,
 } from "./pluginInstall.js";
+
+const claudePin = pluginContract.launcherPackages?.claude ?? pluginContract.mcpPackage;
 
 async function writeCli(dir: string): Promise<string> {
   const cli = join(dir, "cli.js");
@@ -114,16 +117,16 @@ test("buildMcpServerEntry uses absolute node for Cursor even when online", () =>
 
   const claudeOnline = buildMcpServerEntry({ client: "claude", offline: false });
   assert.equal(claudeOnline.command, "npx");
-  assert.deepEqual(claudeOnline.args, ["-y", MCP_PACKAGE_PIN, "--client", "claude"]);
+  assert.deepEqual(claudeOnline.args, ["-y", claudePin, "--client", "claude"]);
   assert.equal(claudeOnline.env?.YAAIF_OIDC_AUTHORITY, "${user_config.YAAIF_OIDC_AUTHORITY}");
 
   const vscodeOnline = buildMcpServerEntry({ client: "vscode", offline: false });
   assert.equal(vscodeOnline.command, "npx");
-  assert.deepEqual(vscodeOnline.args, ["-y", MCP_PACKAGE_PIN, "--client", "vscode"]);
+  assert.deepEqual(vscodeOnline.args, ["-y", pluginContract.launcherPackages?.vscode ?? MCP_PACKAGE_PIN, "--client", "vscode"]);
 
   const intellijOnline = buildMcpServerEntry({ client: "intellij", offline: false });
   assert.equal(intellijOnline.command, "npx");
-  assert.deepEqual(intellijOnline.args, ["-y", MCP_PACKAGE_PIN, "--client", "intellij"]);
+  assert.deepEqual(intellijOnline.args, ["-y", pluginContract.launcherPackages?.intellij ?? MCP_PACKAGE_PIN, "--client", "intellij"]);
 
   const offline = buildMcpServerEntry({
     client: "codex",
@@ -511,7 +514,7 @@ test("executeInstall keeps downloaded Claude source in managed state", async () 
     const mcp = JSON.parse(await readFile(join(home, "plugin", ".mcp.json"), "utf8")) as {
       mcpServers: { yaaif: { args: string[]; env: Record<string, string> } };
     };
-    assert.deepEqual(mcp.mcpServers.yaaif.args, ["-y", MCP_PACKAGE_PIN, "--client", "claude"]);
+    assert.deepEqual(mcp.mcpServers.yaaif.args, ["-y", claudePin, "--client", "claude"]);
     assert.equal(mcp.mcpServers.yaaif.env.KEEP, "yes");
   } finally {
     if (prevHome === undefined) delete process.env.YAAIF_CLAUDE_HOME;

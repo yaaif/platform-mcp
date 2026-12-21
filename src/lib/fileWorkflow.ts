@@ -67,7 +67,7 @@ export type FileWorkflowOptions = {
   enabled?: boolean;
 };
 
-export type WorkflowBody = Record<string, unknown> & { name: string };
+export type WorkflowBody = Record<string, unknown> & { name: string; trigger_rules: [Record<string, unknown> & { event_types: [FileEventType] }] };
 
 type GraphNode = { id: string; type: string; config: Record<string, unknown> };
 
@@ -117,7 +117,7 @@ export function validateFileWorkflowOptions(opts: FileWorkflowOptions): string[]
     }
   }
   if (opts.agent_id?.trim() && opts.filter_contains?.trim()) {
-    problems.push("use either agent_id or filter_contains (a rule has one substring filter)");
+    problems.push("use either agent_id or filter_contains");
   }
   for (const [index, step] of (opts.steps ?? []).entries()) {
     if (!step.tool_name?.trim()) problems.push(`steps[${index}].tool_name is required`);
@@ -170,7 +170,7 @@ export function buildFileWorkflows(opts: FileWorkflowOptions): WorkflowBody[] {
 
     const edges = nodes.slice(0, -1).map((node, i) => ({ from: node.id, to: nodes[i + 1].id, condition: "default" }));
     const suffix = event.replace("file.", "").replace(/_/g, " ");
-    const rule: Record<string, unknown> = {
+    const rule: WorkflowBody["trigger_rules"][number] = {
       name: `${baseName}: ${suffix}`,
       enabled: opts.enabled ?? true,
       source_type: FILE_EVENT_SOURCE,
@@ -179,7 +179,10 @@ export function buildFileWorkflows(opts: FileWorkflowOptions): WorkflowBody[] {
       dedupe_window_seconds: 0,
       cooldown_seconds: 0,
     };
-    if (filter) rule.filter_contains = filter;
+    if (filter) {
+      rule.filter_mode = opts.agent_id?.trim() ? "origin_agent_id" : "text";
+      rule.filter_contains = filter;
+    }
     return {
       name: `${baseName}: ${suffix}`,
       description: opts.description?.trim() || `Handles ${event} for uploaded files.`,

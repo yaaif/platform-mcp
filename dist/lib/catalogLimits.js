@@ -15,23 +15,45 @@ export function appendClampedLimit(params, limit) {
         return;
     params.set("limit", String(clampCatalogLimit(limit, 20)));
 }
-export async function listAllMcpToolNames(getJSON) {
+export async function readMcpCatalog(catalog, getJSON) {
     const names = [];
-    let offset = 0;
-    for (let page = 0; page < MCP_TOOLS_MAX_PAGES; page++) {
-        const path = `/api/mcp-tools?limit=${MCP_TOOLS_PAGE_LIMIT}&offset=${offset}`;
-        const res = await getJSON(path);
-        for (const item of res.items ?? []) {
-            const n = String(item.name ?? "").trim();
-            if (n)
-                names.push(n);
+    const base = catalog === "servers" ? "/api/mcp-tools/servers" : "/api/mcp-tools";
+    try {
+        let offset = 0;
+        for (let page = 0; page < MCP_TOOLS_MAX_PAGES; page++) {
+            const res = await getJSON(`${base}?limit=${MCP_TOOLS_PAGE_LIMIT}&offset=${offset}`);
+            if (!Array.isArray(res.items))
+                throw new Error("Missing catalog items");
+            for (const row of res.items) {
+                const name = (catalog === "servers" ? row.server_name : row.name)?.trim();
+                if (!name)
+                    throw new Error("Missing catalog name");
+                names.push(name);
+                if (catalog === "servers") {
+                    names.push(name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""));
+                    if (row.id)
+                        names.push(row.id);
+                }
+            }
+            const next = nextPageOffset(res.pagination, offset, res.items.length, MCP_TOOLS_PAGE_LIMIT);
+            if (next === null)
+                return { names };
+            offset = next;
         }
-        if (!res.pagination?.has_more)
-            break;
-        const next = res.pagination.next_offset ?? offset + MCP_TOOLS_PAGE_LIMIT;
-        if (next <= offset)
-            break;
-        offset = next;
+        throw new Error("Catalog page limit reached");
     }
-    return names;
+    catch (error) {
+        return { names, error: String(error) };
+    }
+}
+/** Return the next offset, or null when all rows have been read. */
+export function nextPageOffset(page, offset, count, limit) {
+    if (page?.has_more === false || (!page && count < limit))
+        return null;
+    if (page?.has_more !== true)
+        throw new Error("Pagination information is missing");
+    const next = page.next_offset ?? offset + count;
+    if (!count || next !== offset + count)
+        throw new Error("Invalid pagination offset");
+    return next;
 }

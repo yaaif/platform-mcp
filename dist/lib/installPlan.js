@@ -5,7 +5,8 @@ import { clientDescriptor, loadConfig } from "../config.js";
 import { readInstalledVersion } from "./pluginCleanup.js";
 import { pluginArchiveUrl } from "./pluginSource.js";
 import { stableBridgePath } from "./stableBridge.js";
-import { MCP_PACKAGE_PIN, PACKAGE_VERSION } from "../version.js";
+import { PACKAGE_VERSION } from "../version.js";
+import { launcherPackage } from "../pluginContract.cjs";
 export async function createInstallPlan(options) {
     const { client } = options;
     const stateHome = loadConfig(clientDescriptor(client)).stateHome;
@@ -63,7 +64,7 @@ export async function createInstallPlan(options) {
         current_version: currentVersion,
         target_version: PACKAGE_VERSION,
         source,
-        launcher: { kind: absolute ? "absolute" : "npx", bridge: absolute ? stableBridgePath(stateHome) : MCP_PACKAGE_PIN },
+        launcher: { kind: absolute ? "absolute" : "npx", bridge: absolute ? stableBridgePath(stateHome) : launcherPackage(client) },
         actions,
         native: {
             build_only: Boolean(options.buildOnly),

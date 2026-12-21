@@ -5,6 +5,7 @@ import { getTlsResolveInfo, installTlsDispatcher, yaaifFetch } from "../client/t
 import { inferProfileId } from "../platform/profiles.js";
 import { redactSecrets } from "../lib/telemetry.js";
 import { ensureDevSession } from "../lib/devSession.js";
+import { probeOpsValidation } from "../lib/opsValidation.js";
 import { collectFeatureCapabilities } from "../lib/featureProbes.js";
 import { collectInstallHealth, cursorPluginDest } from "../lib/pluginInstall.js";
 import type { Ctx } from "./ctx.js";
@@ -43,6 +44,7 @@ export function registerDoctorTools(server: McpServer, ctx: Ctx): void {
     },
   }, async ({ login_if_needed }) => {
     const checks: { name: string; ok: boolean; detail?: unknown }[] = [];
+    const restrictedChecks: string[] = [];
     const add = (name: string, okFlag: boolean, detail?: unknown) => {
       checks.push({ name, ok: okFlag, detail: detail !== undefined ? redactSecrets(detail) : undefined });
     };
@@ -203,13 +205,13 @@ export function registerDoctorTools(server: McpServer, ctx: Ctx): void {
             session_id: ensured.session_id,
             agent_id: ensured.agent_id || undefined,
             resolve_workspace: false,
-          }),
+          }, ensured.request),
           ctx.api.agentJSON<{ is_error?: boolean }>("POST", "/api/local-tools/load_artifacts/call", {
             arguments: {},
             session_id: ensured.session_id,
             agent_id: ensured.agent_id || undefined,
             resolve_workspace: false,
-          }),
+          }, ensured.request),
         ]);
         const okFilesSmoke =
           listRes?.is_error !== true && artifactsRes?.is_error !== true;
@@ -311,35 +313,12 @@ export function registerDoctorTools(server: McpServer, ctx: Ctx): void {
         });
         void ctx.telemetry.increment(routeOk ? "doctor_file_artifacts_api_ok" : "doctor_file_artifacts_api_fail");
       }
-      try {
-        // Missing seed → 400 means the RO ops route is mounted.
-        await ctx.api.agentJSON("GET", "/api/ops/correlate");
-        add("ops_api", true, { note: "unexpected 200 without seed" });
-        void ctx.telemetry.increment("doctor_ops_api_ok");
-      } catch (e) {
-        const msg = String(e);
-        const routeOk = /\b400\b/.test(msg) || /at least one of session_id/i.test(msg);
-        add("ops_api", routeOk, { error: msg.slice(0, 240) });
-        void ctx.telemetry.increment(routeOk ? "doctor_ops_api_ok" : "doctor_ops_api_fail");
-      }
-      try {
-        // Missing request_id → 400 means telemetry ops proxy is mounted.
-        await ctx.api.agentJSON("GET", "/api/ops/flow-events");
-        add("ops_telemetry", true, { note: "unexpected 200 without request_id" });
-        void ctx.telemetry.increment("doctor_ops_telemetry_ok");
-      } catch (e) {
-        const msg = String(e);
-        const routeOk =
-          /\b400\b/.test(msg) ||
-          /request_id is required/i.test(msg) ||
-          /\b403\b/.test(msg); // mounted but missing api.metrics.read
-        add("ops_telemetry", routeOk, {
-          error: msg.slice(0, 240),
-          hint: routeOk && /\b403\b/.test(msg)
-            ? "Route exists; grant api.metrics.read for telemetry drill-down"
-            : undefined,
-        });
-        void ctx.telemetry.increment(routeOk ? "doctor_ops_telemetry_ok" : "doctor_ops_telemetry_fail");
+      for (const [name, route] of [["ops_api", "correlate"], ["ops_telemetry", "flow-events"]] as const) {
+        const probe = await probeOpsValidation(ctx.api, route);
+        add(name, probe.status !== "failed", probe);
+        if (probe.status === "permission_denied") restrictedChecks.push(name);
+        const outcome = probe.status === "validated" ? "ok" : probe.status === "failed" ? "fail" : "permission_denied";
+        void ctx.telemetry.increment(`doctor_${name}_${outcome}`);
       }
       try {
         const capabilities = await collectFeatureCapabilities(ctx.api);
@@ -362,7 +341,8 @@ export function registerDoctorTools(server: McpServer, ctx: Ctx): void {
     const summary = failed.length
       ? `Doctor found ${failed.length} issue(s): ${failed.map((f) => f.name).join(", ")}`
       : "Doctor checks passed.";
-    return failed.length ? fail(summary, { checks, ready: false }) : ok(summary, { checks, ready: true });
+    const message = restrictedChecks.length ? `${summary} Permission limited the ${restrictedChecks.join(", ")} check.` : summary;
+    return failed.length ? fail(message, { checks, ready: false }) : ok(message, { checks, ready: true });
   });
 
   server.registerTool("yaaif_telemetry_get", {

@@ -1,4 +1,4 @@
-/** Shared MCP deployment helpers for compose + kubernetes_gitops. */
+/** Deployment-service MCPServer resource views and request paths. */
 export type SecretEnvMapping = {
     env_name: string;
     credential_id: string;
@@ -10,17 +10,23 @@ export type ClientSecretHeaderMapping = {
     credential_key: string;
 };
 export type DeploymentRecord = {
+    operation_attempt?: {
+        operation_id: string;
+        action?: string;
+        state: "not_recorded" | "accepted" | "current" | "superseded";
+        generation?: number;
+    };
     id?: string;
     name?: string;
+    definition_revision?: string;
     image?: string;
+    managed_source_commit?: string;
+    running_source_commit?: string;
     registry_credential_id?: string;
     source_git_remote_url?: string;
     source_git_credential_id?: string;
-    deployment_method?: string;
     container_port?: number;
     mcp_path?: string;
-    endpoint_mode?: string;
-    endpoint_host?: string;
     transport_type?: string;
     env?: Record<string, string>;
     secret_env?: SecretEnvMapping[];
@@ -28,44 +34,29 @@ export type DeploymentRecord = {
     auto_register?: boolean;
     auto_import_tools?: boolean;
     external_mcp_server_id?: string;
+    phase?: string;
+    desired_state?: string;
+    resource?: {
+        generation?: number;
+        exists?: boolean;
+        deleting_at?: string;
+        redeploy_operation_id?: string;
+        registration_operation_id?: string;
+    };
+    status?: {
+        replicas: number;
+        ready_replicas: number;
+        observed_generation?: number;
+        registered_operation_id?: string;
+        conditions?: {
+            type: string;
+            status: string;
+            observed_generation?: number;
+            failure?: boolean;
+        }[];
+    } | null;
 };
-export type DeploymentSettings = {
-    default_deployment_method?: string;
-    docker_compose?: unknown;
-    kubernetes?: unknown;
-    gitops?: unknown;
-};
-/** Normalize transport to API-valid values (STREAMABLE_HTTP | SSE). */
-export declare function normalizeTransportType(raw?: string): "STREAMABLE_HTTP" | "SSE";
-export declare function isKubernetesGitops(method?: string): boolean;
-/**
- * Resolve deployment method: explicit arg wins; else tenant settings default;
- * else docker_compose.
- */
-export declare function resolveDeploymentMethod(explicit: string | undefined, settings: DeploymentSettings | null | undefined): "docker_compose" | "kubernetes_gitops";
-export type DeploymentUpdateOverrides = {
-    name?: string;
-    image?: string;
-    registry_credential_id?: string | null;
-    source_git_remote_url?: string | null;
-    source_git_credential_id?: string | null;
-    deployment_method?: string;
-    container_port?: number;
-    mcp_path?: string;
-    endpoint_mode?: string;
-    /** Set to null to clear endpoint_host on PUT. */
-    endpoint_host?: string | null;
-    transport_type?: string;
-    env?: Record<string, string>;
-    secret_env?: SecretEnvMapping[];
-    client_secret_headers?: ClientSecretHeaderMapping[];
-    auto_register?: boolean;
-    auto_import_tools?: boolean;
-};
-/** Build PUT body from a deployment record, optionally overriding fields. */
-export declare function deploymentToUpdateBody(deployment: DeploymentRecord, overrides?: DeploymentUpdateOverrides): Record<string, unknown>;
-/**
- * Choose logs API path based on deployment method.
- * Compose → /logs; kubernetes_gitops → /k8s/logs.
- */
-export declare function deploymentLogsPath(deploymentId: string, method: string | undefined, tail?: number): string;
+export declare function observesCurrentResource(deployment: DeploymentRecord): boolean;
+export declare function registrationAttemptState(deployment: DeploymentRecord, operationId: string): "pending" | "failed" | "registered";
+export declare function registrationState(deployment: DeploymentRecord): "pending" | "registered" | "failed";
+export declare function deploymentLogsPath(deploymentId: string, tail?: number): string;

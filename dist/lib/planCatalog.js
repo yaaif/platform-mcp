@@ -1,87 +1,54 @@
-function asArray(value) {
-    if (Array.isArray(value))
-        return value;
-    if (value && typeof value === "object") {
+export const planCatalogs = [
+    { bucket: "agents", expectation: "agent_names", path: "agents" },
+    { bucket: "skills", expectation: "skill_ids", path: "skills" },
+    { bucket: "workflows", expectation: "workflow_names", path: "ambient/workflows" },
+    { bucket: "mcp_tools", expectation: "mcp_tool_names", path: "mcp-tools" },
+    { bucket: "ambient_agents", expectation: "ambient_agent_names", path: "ambient/agents" },
+    { bucket: "local_tools", expectation: "local_tool_names", path: "local-tools" },
+];
+export function catalogRows(value) {
+    let rows = value;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
         const obj = value;
-        if (Array.isArray(obj.items))
-            return obj.items;
-        if (Array.isArray(obj.names))
-            return obj.names;
-        if (Array.isArray(obj.skills))
-            return obj.skills;
-        if (Array.isArray(obj.agents))
-            return obj.agents;
-        if (Array.isArray(obj.workflows))
-            return obj.workflows;
-        if (Array.isArray(obj.tools))
-            return obj.tools;
+        rows = obj.items ?? obj.names ?? obj.skills ?? obj.agents ?? obj.workflows ?? obj.tools;
     }
-    return [];
-}
-function nameOf(row) {
-    if (typeof row === "string")
-        return row.trim();
-    if (!row || typeof row !== "object")
-        return "";
-    const o = row;
-    return String(o.name ?? o.id ?? "").trim();
-}
-function idOf(row) {
-    if (typeof row === "string")
-        return row.trim();
-    if (!row || typeof row !== "object")
-        return "";
-    const o = row;
-    return String(o.id ?? "").trim();
-}
-export function extractCatalogBuckets(raw) {
-    const localRaw = raw.local_tools;
-    let localRows = asArray(localRaw);
-    if (localRaw && typeof localRaw === "object" && Array.isArray(localRaw.names)) {
-        localRows = localRaw.names;
-    }
-    return {
-        agents: asArray(raw.agents).map((r) => ({ id: idOf(r), name: nameOf(r) })),
-        skills: asArray(raw.skills).map((r) => ({ id: idOf(r) || nameOf(r), name: nameOf(r) })),
-        workflows: asArray(raw.ambient_workflows).map((r) => ({ id: idOf(r), name: nameOf(r) })),
-        mcp_tools: asArray(raw.mcp_tools).map((r) => ({ id: idOf(r), name: nameOf(r) })),
-        ambient_agents: asArray(raw.ambient_agents).map((r) => ({ id: idOf(r), name: nameOf(r) })),
-        local_tools: localRows.map((r) => {
-            const n = nameOf(r);
-            return { id: n, name: n };
-        }),
-    };
-}
-function hasName(rows, want) {
-    const target = want.trim().toLowerCase();
-    if (!target)
-        return true;
-    return rows.some((r) => {
-        const n = (r.name || "").toLowerCase();
-        const id = (r.id || "").toLowerCase();
-        return n === target || id === target || id.endsWith(`/${target}`) || n.includes(target);
+    if (!Array.isArray(rows))
+        throw new Error("Invalid catalog list response");
+    return rows.map(row => {
+        if (typeof row === "string")
+            return { id: row.trim(), name: row.trim() };
+        const id = String(row?.id ?? "").trim();
+        const name = String(row?.name ?? id).trim();
+        if (!id && !name)
+            throw new Error("Catalog entry has no ID or name");
+        return { id, name };
     });
 }
-export function verifyPlanAgainstCatalog(expectations, buckets) {
+export function extractCatalogBuckets(raw) {
+    const buckets = { agents: [], skills: [], workflows: [], mcp_tools: [], ambient_agents: [], local_tools: [] };
+    for (const { bucket } of planCatalogs) {
+        const key = bucket === "workflows" ? "ambient_workflows" : bucket;
+        if (raw[key] !== undefined)
+            buckets[bucket] = catalogRows(raw[key]);
+    }
+    return buckets;
+}
+export function matchesCatalogRef(row, want) {
+    const target = want.trim().toLowerCase();
+    return Boolean(target) && (row.name?.toLowerCase() === target || row.id?.toLowerCase() === target);
+}
+export function verifyPlanAgainstCatalog(expectations, buckets, errors = {}) {
     const missing = {};
     const found = {};
-    const check = (key, rows) => {
-        const wants = expectations[key] ?? [];
-        for (const want of wants) {
-            if (hasName(rows, want)) {
-                (found[key] ??= []).push(want);
-            }
-            else {
-                (missing[key] ??= []).push(want);
-            }
+    const unknown = {};
+    for (const { bucket, expectation } of planCatalogs) {
+        const error = errors[bucket === "workflows" ? "ambient_workflows" : bucket];
+        for (const want of expectations[expectation] ?? []) {
+            const matched = buckets[bucket].some(row => matchesCatalogRef(row, want));
+            const group = matched ? found : error ? unknown : missing;
+            (group[expectation] ??= []).push(want);
         }
-    };
-    check("agent_names", buckets.agents);
-    check("skill_ids", buckets.skills);
-    check("workflow_names", buckets.workflows);
-    check("mcp_tool_names", buckets.mcp_tools);
-    check("ambient_agent_names", buckets.ambient_agents);
-    check("local_tool_names", buckets.local_tools);
-    const ok = Object.keys(missing).length === 0;
-    return { ok, found, missing, buckets };
+    }
+    const ok = !Object.keys(missing).length && !Object.keys(unknown).length;
+    return { ok, found, missing, unknown, buckets };
 }

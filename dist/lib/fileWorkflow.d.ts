@@ -44,6 +44,9 @@ export type FileWorkflowOptions = {
 };
 export type WorkflowBody = Record<string, unknown> & {
     name: string;
+    trigger_rules: [Record<string, unknown> & {
+        event_types: [FileEventType];
+    }];
 };
 export declare function validateFileWorkflowOptions(opts: FileWorkflowOptions): string[];
 /** One ambient-workflow create body per requested event. */

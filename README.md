@@ -16,7 +16,7 @@ yaaif setup --yaaif-url https://platform.yaaif.local --device
 yaaif tenant list
 yaaif doctor --json
 yaaif features --json
-yaaif agents list --limit 10
+yaaif agents list --agent-type workflow --limit 10 --offset 0
 yaaif wiki search "release policy" --scope common
 yaaif wiki rebuilds latest
 yaaif updates status
@@ -60,7 +60,7 @@ Other IDEs and the CLI keep the full flat MCP tool contract. OpenCode registers 
 | `yaaif_access` / `yaaif_migration` | Tenant access and profile/catalog migration |
 | `yaaif_wiki` / `yaaif_updates` | Read-only Wiki and release inspection |
 
-Pass the operation as `action` and the original tool input in `arguments`. Use `action="help"` to list operations with their original descriptions and JSON schemas, or add `operation` for one schema. For example:
+Pass the operation as `action` and the original tool input in `arguments`. Use `action="help"` to list actions with short descriptions. Use `query="file"` to filter by action name or summary. Use `operation="file_put"` for that action’s full description and input schema. For example:
 
 ```json
 {"action":"get","arguments":{"agent_id":"agent-1"}}
@@ -68,7 +68,9 @@ Pass the operation as `action` and the original tool input in `arguments`. Use `
 
 This calls the same handler and validation schema as `yaaif_agent_get` on the other clients. OpenCode's default `build`, `plan` and `general` agents expose the complete compact registry, so cross-domain work continues in the current session with the same ids and context. Specialist slash commands offer optional focused modes with narrower permissions.
 
-Plugin lifecycle commands are `yaaif plugins list`, `check`, `install`, and `update`. Use `--plugin-src` for a source override or offline install; marketplace-managed IDEs report their native update action. `plugins check --online` additionally compares npm metadata, while offline checks inspect local manifests and launch commands.
+For agent discovery, call `yaaif_agents` with `{"action":"list","arguments":{"agent_type":"workflow","limit":10,"offset":0}}`. Follow `result.pagination.next_offset` while `has_more` is true. When an older agent-service ignores `agent_type`, the bridge filters each returned page. Continue while `has_more` is true even if that page has no matches.
+
+Plugin lifecycle commands are `yaaif plugins list`, `check`, `install`, and `update`. Use `--plugin-src` for a source override or offline install; marketplace-managed IDEs report their native update action. `plugins check --online` verifies the exact npm launcher version and reports newer releases. For an absolute launcher it checks the local executable and bridge file.
 
 For an existing platform, provision the CLI's PKCE/device-grant client with `scripts/keycloak/ensure-yaaif-ide-client.sh cli`. Fresh realm imports already include it.
 
@@ -108,17 +110,17 @@ cd ~
 
 ## Shared installer
 
-The CLI asks you to choose hosted `https://platform.yaaif.ai` or another YAAIF URL. Cursor, Claude Code, Codex, VS Code, and IntelliJ automatically download the plugin source tagged `v1.7.0`, matching the platform and bridge versions. VS Code builds/installs a VSIX; IntelliJ builds/installs a jar with its bundled Gradle wrapper.
+The prepared 1.7.0 installer asks you to choose hosted `https://platform.yaaif.ai` or another YAAIF URL. Cursor, Claude Code, Codex, VS Code, and IntelliJ automatically download the plugin source tagged `v1.7.0`. VS Code builds and installs a VSIX. IntelliJ builds and installs a jar with its bundled Gradle wrapper.
 
 ```bash
-npx -y @yaaif/platform-mcp@1.7.0 --install --client cursor|vscode|intellij|claude|codex|opencode
+node /path/to/platform-mcp/dist/cli.js --install --client cursor|vscode|intellij|claude|codex|opencode
 ```
 
 Non-interactive:
 
 ```bash
-npx -y @yaaif/platform-mcp@1.7.0 --install --client claude --yaaif-url https://your.yaaif.host
-npx -y @yaaif/platform-mcp@1.7.0 --install --client cursor --profile hosted
+npx -y @yaaif/platform-mcp@1.3.7 --install --client claude --yaaif-url https://your.yaaif.host
+node /path/to/platform-mcp/dist/cli.js --install --client cursor --profile hosted
 ```
 
 `--no-login` skips the browser. The installer stages the self-contained bridge under `~/.yaaif/<client>/bridge/`, so Cursor does not pin a temporary npx-cache path and `--cli-path` is only an optional override. Claude/Codex managed sources stay under `~/.yaaif/<client>/plugin/` for native local registration.
@@ -148,7 +150,7 @@ yaaif-platform-mcp --install --client cursor|claude|codex --plugin-src <dir> --o
 
    ```bash
    cd ~
-   npx -y @yaaif/platform-mcp@1.7.0 --install --client cursor
+   node /path/to/platform-mcp/dist/cli.js --install --client cursor
    ```
 
    Choose hosted or your YAAIF URL and complete browser login.
@@ -167,11 +169,11 @@ Marketplace alternative (when published): install **yaaif** from Cursor Marketpl
 
 ## Claude Code — end to end
 
-1. **Install profile and managed plugin source**
+1. **Configure the Claude profile**
 
    ```bash
    cd ~
-   npx -y @yaaif/platform-mcp@1.7.0 --install --client claude
+   npx -y @yaaif/platform-mcp@1.3.7 --install --client claude
    ```
 
 2. **Add marketplace and install plugin (required)**
@@ -183,12 +185,12 @@ Marketplace alternative (when published): install **yaaif** from Cursor Marketpl
 
    Or **Customize → Plugins → Add** → GitHub `yaaif/claude-plugin` → install **`yaaif-platform`**. Do not search for `yaaif/yaaif-platform`.
 
-   Managed local source: `claude --plugin-dir ~/.yaaif/claude/plugin` or add that directory as a local marketplace.
+   To use a local plugin checkout, run `claude --plugin-dir /path/to/claude-plugin`.
 
 3. **New session**  
    Quit Claude Code, open a new session, optionally `/plugin configure yaaif-platform@yaaif`, then `/yaaif-platform:yaaif-login` and `/yaaif-platform:yaaif-doctor`.
 
-MCP start command: `npx -y @yaaif/platform-mcp@1.7.0 --client claude`.
+The marketplace plugin launches `npx -y @yaaif/platform-mcp@1.3.7 --client claude`.
 
 ---
 
@@ -198,7 +200,7 @@ MCP start command: `npx -y @yaaif/platform-mcp@1.7.0 --client claude`.
 
    ```bash
    cd ~
-   npx -y @yaaif/platform-mcp@1.7.0 --install --client codex
+   node /path/to/platform-mcp/dist/cli.js --install --client codex
    ```
 
 2. **Add marketplace and install plugin (required)**
@@ -208,14 +210,14 @@ MCP start command: `npx -y @yaaif/platform-mcp@1.7.0 --client claude`.
 3. **Verify**  
    `$yaaif-login` then `$yaaif-doctor`. Codex has no `userConfig` and no `commands/`; short names are alias skills.
 
-MCP start command: `npx -y @yaaif/platform-mcp@1.7.0 --client codex`.
+MCP start command: `npx -y @yaaif/platform-mcp@1.3.7 --client codex`.
 
 ---
 
 ## VS Code — native install
 
 ```bash
-npx -y @yaaif/platform-mcp@1.7.0 --install --client vscode
+node /path/to/platform-mcp/dist/cli.js --install --client vscode
 ```
 
 The installer downloads the matching source, runs `npm ci` and `npm run package`, and calls `code --install-extension` on the generated VSIX. If `code` is unavailable, install the printed path under `~/.yaaif/vscode/packages/` manually or set `--code-path`. Use `--build-only` to skip IDE modification, then reload VS Code and run **YAAIF: Configure MCP Bridge**.
@@ -225,7 +227,7 @@ The installer downloads the matching source, runs `npm ci` and `npm run package`
 Requires Java 21 or later; no system Gradle is needed because the plugin includes its wrapper.
 
 ```bash
-npx -y @yaaif/platform-mcp@1.7.0 --install --client intellij
+node /path/to/platform-mcp/dist/cli.js --install --client intellij
 ```
 
 The installer builds `yaaif-jetbrains-1.7.0-base.jar`, backs up any previous `yaaif-jetbrains.jar`, and installs into the newest detected IntelliJ plugins directory. Set `--jetbrains-plugins-dir` for a different IDE or `--gradle-path` for another Gradle executable. Use `--build-only` to skip installation, then restart IntelliJ and run **YAAIF: Configure MCP Bridge**.
@@ -290,19 +292,21 @@ Cursor, Claude Code and Codex also ship the `yaaif-create-file-workflow` skill (
 
 Optional `YAAIF_EXTRA_CA_FILE` for a local/corporate CA. Each server profile has an isolated session in `~/.yaaif/<ide>/profile-sessions/<profile-id>/session.json` (`0600`), with one-time migration from the legacy single `session.json`. Switching profiles restores that server's login and tenant when present and never reuses another server's token. Do not commit the state directory.
 
-`yaaif profile list` shows safe authentication and tenant status for every server. `yaaif profile clone SOURCE_ID DEST_ID` copies only endpoint/TLS configuration, not credentials. `yaaif copy scenario SPEC_ID --from SOURCE --to DEST` previews a cross-server draft copy; rerun with `--yes` after review. Conflicting slugs fail safely unless `--new-slug` is provided. Bindings, release history, provenance, tenant IDs, credentials, and tokens are excluded.
+`yaaif profile list` shows safe authentication and tenant status for every server. `yaaif profile clone SOURCE_ID DEST_ID` copies only endpoint/TLS configuration, not credentials. `yaaif copy scenario SPEC_ID --from SOURCE --to DEST` previews a cross-server draft copy; apply with `--revision N --expected-review JSON --yes` using the preview’s revision and review. The review covers the portable draft, destination slug, both tenants and platform endpoints. The preview lists references to rebind and omitted evidence sections. New slots start planned and requirements start open. Conflicting slugs fail safely unless `--new-slug` is provided. Bindings, release history, provenance, tenant IDs, credentials, and tokens are excluded.
 
 Move configurations between machines with `yaaif profile export --out profiles.json` and `yaaif profile import profiles.json`. Import previews first; apply with `--yes` and optionally `--activate ID`. Bundles contain endpoint/TLS configuration only—never sessions, tokens, or secret contents—and refuse to overwrite existing profiles. MCP equivalents are `yaaif_platform_bundle_export` and `yaaif_platform_bundle_import`.
 
-Copy complete skill packs with `yaaif copy skill SKILL_ID --from SOURCE --to DEST`. The preview lists remapped files and excluded credential/private-key material. Apply with `--yes`; destination conflicts require `--new-id`. Agent mappings, Scenario bindings, and sessions are not copied. MCP equivalent: `yaaif_skill_copy`.
+Copy complete skill packs with `yaaif copy skill SKILL_ID --from SOURCE --to DEST`. The preview lists remapped file digests, exclusions, governance settings and intended enablement. Pass its `review` as `--expected-review JSON --yes` for the first copy. A staged copy accepts its `--resume-token` for the original profiles, endpoints, and tenants. For a legacy token, first run a dry-run with that token. Review the source and destination shown in `scope`, then apply with the token and the new `--expected-review JSON`. For a catalog, preview with the receipt and pass the refreshed `--skill-reviews JSON`. Pass the preview’s `creation_operation_id` as `--creation-operation-id UUID` on apply. If the apply response is lost, preview with `--recover-creation-id UUID` in the same scope and continue with the returned resume token. Recovery by operation ID requires an agent service that stores creation receipts. If a receipt is retired, review a fresh preview to create the deleted skill again. A resume can replace an untouched scaffold when its receipt includes the original digest. An edited scaffold requires reconciliation. For a new copy, destination conflicts require `--new-id`. Agent mappings, Scenario bindings, and sessions are not copied. MCP equivalent: `yaaif_skill_copy`.
 
-Copy ambient workflows with `yaaif copy workflow WORKFLOW_ID --from SOURCE --to DEST`. The destination ambient agent must already exist (override with `--ambient-agent-id`). Graph logic is preserved, but server-specific credentials, approval strategy IDs, Scenario bindings, and run history are removed. New workflows are installed disabled with async execution and approval requirements off for review. MCP equivalent: `yaaif_ambient_workflow_copy`.
+Copy ambient workflows with `yaaif copy workflow WORKFLOW_ID --from SOURCE --to DEST`. The destination ambient agent must already exist (override with `--ambient-agent-id`). Graph logic is preserved, but server-specific credentials, approval strategy IDs, Scenario bindings, and run history are removed. New workflows start disabled with async execution off. The copy preserves an explicit approval override and inherits the destination parent’s approval setting when the source workflow inherits. Explicit execution modes are preserved. Inherited modes follow the destination parent. The preview and read-back cover mode, approval and data classification. For file triggers, inspect `file_trigger_bindings` and pass `--file-trigger-targets JSON` keyed by rule. A destination agent ID scopes the rule to that origin. For a legacy filter, null keeps the reviewed text match. For restricted callers, pass `--caller-agent-ids JSON` to map each source agent to its destination. Apply with `--expected-review JSON --yes` using the preview’s `review` object. Keep that review and its `operation_id` for recovery. Reusing the original key with `--operation-id ID` recovers a matching creation after a disconnect. If its graph or async settings changed, the receipt identifies the destination and differing fields. MCP equivalent: `yaaif_ambient_workflow_copy`.
 
-Copy external MCP connections with `yaaif copy mcp-server SERVER_ID --from SOURCE --to DEST`. Only endpoint metadata and non-secret header mappings are copied. Credential IDs, profiles, mappings, literal headers, and tool refresh calls are excluded. The result lists required credential rebinding and `refresh_required: true`. Use `--new-name` or `--new-endpoint` to avoid conflicts. MCP equivalent: `yaaif_mcp_server_copy`.
+Copy external MCP connections with `yaaif copy mcp-server SERVER_ID --from SOURCE --to DEST`. Review the connection settings and pass the preview’s `review` as `--expected-review JSON --yes`. If readback reports an unverified destination, add `--verify-destination-id ID` with the original review to check it again. The preview and receipt list the non-secret header requirements in `headers_to_rebind`. In the destination tenant, use `yaaif_mcp_server_set_header_mappings` with the created server ID, reviewed default profile name and revision, and selected destination credentials before refreshing tools. On a server without profiles use `default` and revision zero. A personal-required profile rejects tenant-wide header bindings. Credential IDs, profiles, mappings, literal headers, and tool refresh calls are excluded. The result lists required credential rebinding and `refresh_required: true`. Use `--new-name` or `--new-endpoint` to avoid conflicts. MCP equivalent: `yaaif_mcp_server_copy`.
 
-Copy agent definitions with `yaaif copy agent AGENT_ID --from SOURCE --to DEST`. Prompt, description, and agent type are preserved; skill mappings, Scenario bindings, and activation state are not. The destination agent is created disabled and lists required skill IDs for explicit remapping. MCP equivalent: `yaaif_agent_copy`.
+Copy agent definitions with `yaaif copy agent AGENT_ID --from SOURCE --to DEST`. Review the prompt, description, type and required skill IDs. Pass the preview’s `review` as `--expected-review JSON --yes` to apply. Prompt, description, and agent type are preserved; skill mappings, Scenario bindings, and activation state are not. The destination agent is created disabled and lists required skill IDs for explicit remapping. MCP equivalent: `yaaif_agent_copy`.
 
-Migrate selected resources together with `yaaif copy catalog --from SOURCE --to DEST --mcp-servers IDS --skills IDS --agents IDS --ambient-agents IDS --workflows IDS --scenarios IDS`. The plan covers every selected resource and conflict before applying in dependency order: MCP connections, skills, agents, ambient agents, workflows, then Scenarios. Any conflict aborts before writes. Sessions, credentials, bindings, and run history are excluded. MCP equivalent: `yaaif_catalog_copy`.
+Migrate selected resources together with `yaaif copy catalog --from SOURCE --to DEST --mcp-servers IDS --skills IDS --agents IDS --ambient-agents IDS --workflows IDS --scenarios IDS`. For a selection containing Scenarios, pass both preview maps with `--scenario-revisions JSON --scenario-reviews JSON` when applying. For MCP servers, pass `mcp_server_reviews` as `--mcp-server-reviews JSON`. For ordinary agents, pass `agent_reviews` as `--agent-reviews JSON`. For new skills, pass `skill_reviews` and `skill_creation_ids` as `--skill-reviews JSON` and `--skill-creation-ids JSON`. For staged skills, reselect the skill with its catalog receipt to resume or verify a separate repair. For ambient agents and workflows, also pass the preview’s `ambient_reviews` as `--ambient-reviews JSON`. Interrupted receipts retain these reviews and `workflow_operation_ids` for `--resume-from`. Catalog copies can resolve caller agents selected in the same batch. A partial resume carries forward `unresolved` and `unattempted` until complete. Use `--skip-failed KIND:ID,...` to record an intentional omission. To refresh an unattempted Scenario, preview with its full `--resume-from` receipt, select it with `--scenarios`, and pass its ID to `--refresh-unattempted-scenarios`. Review the refreshed draft and use that preview as the apply receipt. Attempted Scenarios retain their original review. Each resource kind and ID can be selected once. Individual and catalog copies pin the authenticated source and destination tenants for the operation. The plan covers every selected resource and conflict before applying in dependency order: MCP connections, skills, agents, ambient agents, workflows, then Scenarios. Any conflict aborts before writes. Sessions, credentials, bindings, and run history are excluded. MCP equivalent: `yaaif_catalog_copy`.
+
+Use credential IDs and field names in plans. For credential creation, use an empty `values` object during dry-run. Pass the returned actions, including `required_inputs`, unchanged to revalidate. Supply the write-only fields listed in `required_inputs` only when dispatching the claimed step. Keep secret literals out of notes, errors and result IDs.
 
 ## Local development
 
@@ -349,6 +353,8 @@ YAAIF_GOVERNANCE_SMOKE=1 node --import tsx --test src/integration/governanceBrid
 ```
 
 These six-client tests use fresh unauthenticated state. Signed-in tenant and native IDE interaction smoke tests remain release checks.
+
+For the six authenticated Cursor checks, point `YAAIF_CURSOR_HOME` at a signed-in test profile and set `YAAIF_INTEGRATION=1` and `YAAIF_KIAC_RECOVERY_INTEGRATION=1`. Set `YAAIF_KIAC_RECOVERY_IMAGE` to a disposable HTTP MCP fixture image available to kiac. Set `YAAIF_KIAC_RECOVERY_PORT` if it listens on a port other than 8095. The recovery checks create and remove a draft and deployment in the selected test tenant.
 
 
 ## IDE skill scans, diagnostics, fixes and improvements

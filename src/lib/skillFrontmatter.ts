@@ -1,3 +1,4 @@
+import type { CatalogNames } from "./catalogLimits.js";
 /** Minimal SKILL.md frontmatter tool extraction (no YAML dependency). */
 
 export function extractFrontmatterBlock(markdown: string): string {
@@ -95,32 +96,45 @@ export type ToolCheckResult = {
   found_local: string[];
   found_mcp: string[];
   missing: string[];
+  unknown: string[];
+  catalog_errors: Record<string, string>;
 };
 
 export function verifyToolsAgainstCatalogs(
   tools: string[],
-  localNames: string[],
-  mcpNames: string[],
+  local: CatalogNames, external: CatalogNames, servers: CatalogNames,
 ): ToolCheckResult {
-  const localSet = new Set(localNames.map((n) => n.toLowerCase()));
-  const mcpSet = new Set(mcpNames.map((n) => n.toLowerCase()));
+  const asSet = (catalog: CatalogNames) => new Set(catalog.names.map(name => name.toLowerCase()));
+  const localSet = asSet(local);
+  const mcpSet = asSet(external);
+  const serverSet = asSet(servers);
+  const unknown: string[] = [];
+  const catalog_errors: Record<string, string> = {};
+  for (const [name, catalog] of Object.entries({ local, external, servers })) {
+    if (catalog.error) catalog_errors[name] = catalog.error;
+  }
   const found_local: string[] = [];
   const found_mcp: string[] = [];
   const missing: string[] = [];
   for (const tool of tools) {
     const key = tool.toLowerCase();
     if (isServerWildcardToken(tool)) {
-      found_mcp.push(tool);
+      if (serverSet.has(key.slice(0, -2))) found_mcp.push(tool);
+      else if (servers.error) unknown.push(tool);
+      else missing.push(tool);
     } else if (localSet.has(key)) {
       found_local.push(tool);
     } else if (mcpSet.has(key)) {
       found_mcp.push(tool);
+    } else if (local.error || external.error) {
+      unknown.push(tool);
     } else {
       missing.push(tool);
     }
   }
   return {
-    ok: missing.length === 0,
+    ok: missing.length === 0 && unknown.length === 0,
+    unknown, catalog_errors,
     tools,
     found_local,
     found_mcp,

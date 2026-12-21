@@ -1,7 +1,7 @@
 import type { ApiClient } from "../client/http.js";
 
 export type FeatureStatus = "available" | "permission_denied" | "unavailable" | "error";
-export type FeatureId = "agents" | "scenarios" | "credentials" | "wiki" | "platform_updates";
+export type FeatureId = "agents" | "scenarios" | "credentials" | "wiki" | "platform_updates" | "mcp_source";
 
 export type FeatureCapability = {
   status: FeatureStatus;
@@ -44,6 +44,12 @@ const DEFINITIONS: Record<FeatureId, Definition> = {
     path: "/api/wiki/pages?limit=1",
     permission: "agent.memory.read",
     unavailableHint: "Upgrade api-server so Wiki APIs are available.",
+  },
+  mcp_source: {
+    service: "api",
+    path: "/api/mcp-source-settings",
+    permission: "deployment.mcp_source.read",
+    unavailableHint: "Upgrade api-server and deployment-service to use managed MCP source.",
   },
   platform_updates: {
     service: "api",

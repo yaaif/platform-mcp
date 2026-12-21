@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { fail, ok } from "./helpers.js";
-const PAGE_FETCH_CAP = 20;
+const PAGE_FETCH_CONCURRENCY = 6;
 const SEARCH_LIMIT = 5;
 const EXCERPT_CHARS = 400;
 const PAGE_MARKDOWN_CAP = 80_000;
@@ -90,8 +90,14 @@ export function registerDocsTools(server, ctx) {
         },
     }, async ({ q, version }) => {
         const requested = (version ?? "").trim();
+        const endpoint = ctx.cfg.docsBaseUrl;
+        const request = { expectedDocsEndpoint: endpoint };
+        const scopeChanged = () => endpoint !== ctx.cfg.docsBaseUrl;
+        const changed = () => fail("The docs installation changed. Search again on the selected installation.", { code: "docs_scope_changed" });
         try {
-            const manifest = await ctx.api.docsJSON("GET", `/api/manifest${docsQuery(requested)}`);
+            const manifest = await ctx.api.docsJSON("GET", `/api/manifest${docsQuery(requested)}`, request);
+            if (scopeChanged())
+                return changed();
             const resolved = (manifest.version || manifest.current || requested).trim();
             const pages = (manifest.pages ?? [])
                 .map((page) => ({ slug: (page.slug ?? "").trim(), title: (page.title ?? "").trim() }))
@@ -101,25 +107,42 @@ export function registerDocsTools(server, ctx) {
                 return ok(`Docs ${resolved}: ${pages.length} pages.`, {
                     version: resolved,
                     platform_version: manifest.platform_version ?? "",
+                    docs_endpoint: endpoint,
                     pages,
                 });
             }
-            const bodies = await Promise.all(pages.slice(0, PAGE_FETCH_CAP).map(async (page) => {
-                const body = await ctx.api.docsJSON("GET", `/api/page${docsQuery(resolved, page.slug)}`);
-                return {
-                    slug: (body.slug || page.slug).trim(),
-                    title: (body.title || page.title).trim(),
-                    markdown: body.markdown ?? "",
-                };
+            const bodies = [];
+            const unavailable = [];
+            for (let offset = 0; offset < pages.length; offset += PAGE_FETCH_CONCURRENCY) {
+                const batch = pages.slice(offset, offset + PAGE_FETCH_CONCURRENCY);
+                const results = await Promise.allSettled(batch.map(async (page) => {
+                    const body = await ctx.api.docsJSON("GET", `/api/page${docsQuery(resolved, page.slug)}`, request);
+                    if (body.slug !== page.slug || (body.version && body.version !== resolved) || typeof body.markdown !== "string") {
+                        throw new Error("Docs page did not match its manifest entry.");
+                    }
+                    return { slug: page.slug, title: body.title?.trim() || page.title, markdown: body.markdown };
+                }));
+                if (scopeChanged())
+                    return changed();
+                results.forEach((result, index) => {
+                    if (result.status === "fulfilled")
+                        bodies.push(result.value);
+                    else
+                        unavailable.push(batch[index].slug);
+                });
+            }
+            const matches = rankDocPages(bodies, query).map(match => ({
+                ...match, page_call: { name: "yaaif_docs_page", arguments: { page: match.slug, version: resolved, expected_docs_endpoint: endpoint } },
             }));
-            const matches = rankDocPages(bodies, query);
-            return ok(matches.length
-                ? `Docs ${resolved}: ${matches.length} match(es) for “${query}”.`
-                : `Docs ${resolved}: no match for “${query}”.`, {
+            const summary = `Docs ${resolved}: ${matches.length} matches for “${query}”.`;
+            const partial = ` Search covered ${bodies.length} of ${pages.length} pages.`;
+            return ok(summary + (unavailable.length ? partial : ""), {
                 version: resolved,
                 platform_version: manifest.platform_version ?? "",
                 query,
+                docs_endpoint: endpoint,
                 matches,
+                coverage: { complete: unavailable.length === 0, searched: bodies.length, total: pages.length, unavailable },
             });
         }
         catch (e) {
@@ -131,14 +154,24 @@ export function registerDocsTools(server, ctx) {
         inputSchema: {
             page: z.string(),
             version: z.string().optional(),
+            expected_docs_endpoint: z.string().optional().describe("Use the docs_endpoint from search to keep the result on that installation."),
         },
-    }, async ({ page, version }) => {
+    }, async ({ page, version, expected_docs_endpoint }) => {
         const slug = page.trim();
         if (!slug)
             return fail("page is required");
         const requested = (version ?? "").trim();
+        const endpoint = expected_docs_endpoint ?? ctx.cfg.docsBaseUrl;
+        const changed = () => fail("The docs installation changed. Search again on the selected installation.", { code: "docs_scope_changed" });
+        if (endpoint !== ctx.cfg.docsBaseUrl)
+            return changed();
         try {
-            const body = await ctx.api.docsJSON("GET", `/api/page${docsQuery(requested, slug)}`);
+            const body = await ctx.api.docsJSON("GET", `/api/page${docsQuery(requested, slug)}`, { expectedDocsEndpoint: endpoint });
+            if (endpoint !== ctx.cfg.docsBaseUrl)
+                return changed();
+            if (expected_docs_endpoint && (body.slug !== slug || (requested && body.version !== requested))) {
+                return fail("The result no longer matches the version and page from search.", { code: "docs_page_changed" });
+            }
             const markdown = body.markdown ?? "";
             const clipped = clipMarkdown(markdown);
             return ok(`Docs page ${body.slug || slug} (${body.version || requested || "current"}).`, {

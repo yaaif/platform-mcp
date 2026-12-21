@@ -1,3 +1,4 @@
+import type { RequestContext } from "./context.js";
 export type TokenSet = {
     access_token: string;
     refresh_token?: string;
@@ -20,6 +21,7 @@ export type Session = {
     oidc_authority?: string;
     /** Short-lived authoring session for files_* / state local tools. */
     dev_session_id?: string;
+    dev_session_context?: RequestContext;
     /** Optional agent id used with the authoring session. */
     dev_agent_id?: string;
 };

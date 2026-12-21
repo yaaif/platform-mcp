@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import tls from "node:tls";
+import { Readable } from "node:stream";
 let material = {};
 let resolveInfo = {
     ca_file: null,
@@ -219,7 +220,8 @@ function sleep(ms) {
  * fetch()-compatible helper that applies optional extra CA / client mTLS.
  * GET and HEAD retry briefly on gateway errors and connection resets, which is
  * what a service restart looks like. A reused keep-alive socket that the server
- * already closed is retried once for any method, because that request never ran.
+ * reset is retried once for any method unless the caller disables replay. The
+ * reset may occur after the server has received a write.
  */
 export async function yaaifFetch(input, init = {}) {
     const method = (init.method || "GET").toUpperCase();
@@ -278,26 +280,31 @@ async function yaaifFetchOnce(input, init) {
             headers: Object.fromEntries(headers.entries()),
             agent,
         }, (res) => {
-            const chunks = [];
-            res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-            res.on("end", () => {
-                const buf = Buffer.concat(chunks);
-                const rh = new Headers();
-                for (const [k, v] of Object.entries(res.headers)) {
-                    if (v == null)
-                        continue;
-                    rh.set(k, Array.isArray(v) ? v.join(", ") : String(v));
-                }
-                const status = res.statusCode ?? 0;
-                // Response rejects any body (even empty) for 101/204/205/304.
-                const body = [101, 204, 205, 304].includes(status) ? null : buf;
+            const rh = new Headers();
+            for (const [k, v] of Object.entries(res.headers)) {
+                if (v == null)
+                    continue;
+                rh.set(k, Array.isArray(v) ? v.join(", ") : String(v));
+            }
+            const status = res.statusCode ?? 0;
+            const hasBody = ![101, 204, 205, 304].includes(status);
+            const respond = (body) => {
                 try {
-                    resolve(new Response(body, { status, headers: rh }));
+                    resolve(new Response(hasBody ? body : null, { status, headers: rh }));
                 }
                 catch (err) {
                     reject(err);
                 }
-            });
+            };
+            if (init.streamResponse) {
+                if (!hasBody)
+                    res.resume();
+                respond(hasBody ? Readable.toWeb(res) : null);
+                return;
+            }
+            const chunks = [];
+            res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on("end", () => respond(Buffer.concat(chunks)));
         });
         req.on("error", (err) => {
             if (req.reusedSocket && err.code === "ECONNRESET")

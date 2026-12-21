@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { AuthClient } from "../auth/oidc.js";
-import { DeviceStateStore, finishDeviceState, withAuthLock } from "../auth/deviceState.js";
+import { DeviceStateStore, finishDeviceState } from "../auth/deviceState.js";
 import { SessionStore } from "../auth/store.js";
 import { clientDescriptor, loadConfig } from "../config.js";
 import { registerAuthTools } from "./registerAuth.js";
@@ -38,8 +38,9 @@ async function fixture() {
   const call = (name: string, input = {}) => handlers.get(name)!(input);
   return { call, auth, store, starts: () => starts,
     states: new DeviceStateStore(store, cfg.oidcAuthority, cfg.oidcClientId), close: async () => {
-      auth.stopDevicePolling(); server.closeAllConnections(); await new Promise<void>((r) => server.close(() => r()));
-      await withAuthLock(store, async () => {}); await rm(home, { recursive: true, force: true });
+      await auth.stopDevicePolling();
+      server.closeAllConnections(); await new Promise<void>((r) => server.close(() => r()));
+      await rm(home, { recursive: true, force: true });
     } };
 }
 
@@ -63,7 +64,7 @@ test("whoami and ensure_session report pending without issuing another device co
 test("terminal tool outcomes require explicit restart and remain separate from tenant selection", async () => {
   const f = await fixture();
   try {
-    await f.call("yaaif_login_device"); f.auth.stopDevicePolling();
+    await f.call("yaaif_login_device"); await f.auth.stopDevicePolling();
     await f.states.save(finishDeviceState((await f.states.load())!, "access_denied"));
     for (const tool of ["yaaif_whoami", "yaaif_ensure_session"]) {
       const result = await f.call(tool, { login_if_needed: true });

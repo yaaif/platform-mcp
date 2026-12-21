@@ -4,6 +4,7 @@ import open from "open";
 import { yaaifFetch } from "../client/tls.js";
 import { renderLoginCallbackPage } from "./callbackPage.js";
 import { beginLogin, readEpoch, revokeLogin } from "./epoch.js";
+import { requestContext, sameContext } from "./context.js";
 import { SessionStore } from "./store.js";
 import { DeviceLoginError, DeviceStateStore, finishDeviceState, withAuthLock } from "./deviceState.js";
 export { DeviceLoginError } from "./deviceState.js";
@@ -26,6 +27,15 @@ export function openInBrowser(url, onFail = () => { }) {
     void open(url)
         .then((child) => {
         child.on("error", onFail);
+        // The `open` package vendors xdg-open, so a machine with no browser
+        // still spawns a process. That process exits non-zero instead of
+        // emitting "error", and it is unref'd, so the exit has to be observed
+        // or the failure never reaches the caller.
+        child.on("exit", (code, signal) => {
+            if (signal || (typeof code === "number" && code !== 0)) {
+                onFail(new Error(`browser launcher failed (${signal || code})`));
+            }
+        });
     })
         .catch(onFail);
 }
@@ -124,6 +134,7 @@ export class AuthClient {
     cfg;
     profileStore;
     deviceTimer;
+    activeDevicePolls = new Set();
     deviceGeneration = 0;
     deviceScope;
     deviceAbort;
@@ -289,11 +300,13 @@ export class AuthClient {
         return { authority: this.cfg.oidcAuthority, clientId: this.cfg.oidcClientId,
             profileId: this.cfg.activeProfileId || undefined, tenantId: this.cfg.defaultTenantId || undefined, store };
     }
-    stopDevicePolling() {
+    /** Cancel immediately and resolve once outstanding polls have released their locks. */
+    async stopDevicePolling() {
         this.deviceGeneration++;
         clearTimeout(this.deviceTimer);
         this.deviceTimer = undefined;
         this.deviceAbort?.abort();
+        await Promise.all(this.activeDevicePolls);
     }
     /** Resume a persisted attempt without ever starting a new authorization. */
     async resumeDeviceLogin() {
@@ -439,7 +452,7 @@ export class AuthClient {
         const timer = setTimeout(() => {
             this.deviceTarget();
             // Keep the timer marked occupied until this tick finishes.
-            void this.pollDeviceOnce(target, generation).then((next) => {
+            const poll = this.pollDeviceOnce(target, generation).then((next) => {
                 if (this.deviceTimer === timer)
                     this.deviceTimer = undefined;
                 if (generation === this.deviceGeneration && next?.status === "pending")
@@ -455,7 +468,10 @@ export class AuthClient {
                 }
                 console.error("Device sign-in could not access its persisted state; check storage/lock permissions.");
                 // Surface the error on the next tool call; never replace its code.
+            }).finally(() => {
+                this.activeDevicePolls.delete(poll);
             });
+            this.activeDevicePolls.add(poll);
         }, Math.max(1, Math.min(state.next_poll_at, state.expires_at) - Date.now()));
         this.deviceTimer = timer;
         timer.unref();
@@ -595,28 +611,40 @@ export class AuthClient {
     }
     async setTenant(tenantId, tenantName) {
         return this.updateSession((session) => {
+            if (requestContext(this.cfg, session).tenant !== tenantId.trim()) {
+                delete session.dev_session_id;
+                delete session.dev_agent_id;
+                delete session.dev_session_context;
+                delete session.tenant_name;
+            }
             session.tenant_id = tenantId.trim();
             if (tenantName)
                 session.tenant_name = tenantName.trim();
         });
     }
-    async patchSession(patch) {
-        return this.updateSession((session) => {
-            for (const key of ["dev_session_id", "dev_agent_id", "tenant_id", "tenant_name"]) {
-                if (patch[key] !== undefined)
-                    session[key] = patch[key];
-            }
-        });
+    async saveDevSession(expected, sessionId, agentId) {
+        return this.updateSession(session => {
+            session.dev_session_context = expected;
+            session.dev_session_id = sessionId;
+            session.dev_agent_id = agentId;
+        }, expected);
     }
-    async updateSession(update) {
+    async updateSession(update, expected) {
         const target = this.deviceTarget();
         return withAuthLock(target.store, async (assertOwned) => {
             const session = await target.store.load();
             if (!session?.tokens.access_token)
                 throw new ReauthRequiredError("not authenticated; call yaaif_login_device");
             this.assertIssuerMatch(session);
+            const check = () => {
+                assertOwned();
+                if (this.store.path !== target.store.path || (expected && !sameContext(expected, requestContext(this.cfg, session)))) {
+                    throw new Error("Authoring context changed. Select the active tenant and retry.");
+                }
+            };
+            check();
             update(session);
-            await target.store.save(session, assertOwned);
+            await target.store.save(session, check);
             return session;
         });
     }

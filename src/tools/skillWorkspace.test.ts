@@ -23,6 +23,7 @@ function fixture() {
         client: clientDescriptor("cursor"),
         stateHome: "/tmp/skill-workspace-tests",
       },
+      auth: { accessToken: async () => ({ session: { tenant_id: "workspace", subject: "user" } }) },
       api: {
         async agentJSON(...args: unknown[]) {
           calls.push(args);
@@ -72,6 +73,7 @@ test("local lifecycle aliases carry branch selection into resolved workspaces", 
     agent_id: "agent-test",
     arguments: { skill_id: "example", files: [] },
   });
+  assert.equal((calls[0][3] as { expectedContext: { tenant: string } }).expectedContext.tenant, "workspace");
   assert.equal(calls[0][1], "/api/local-tools/skill_update_module_files/call");
   assert.equal((calls[0][2] as Record<string, unknown>).branch, "team/fix");
   assert.equal(
