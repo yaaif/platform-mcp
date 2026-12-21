@@ -442,11 +442,11 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
     }
   });
 
-  // These resolve the mapped Git PAT. Only the OpenCode bridge may call them.
+  // The platform resolves the Git credential for the OpenCode workspace.
   if (ctx.cfg.client.id === "opencode") {
     server.registerTool("yaaif_mcp_source_pull", {
       description:
-        "Clone or update an MCP server's git remote into the OpenCode project. Uses the deployment's mapped Git PAT on the platform. Never returns the token. No-ops with a clear message when the server has no source remote.",
+        "Clone or update an MCP server in the OpenCode workspace. Uses tenant MCP Git settings for managed projects or the server's Git mapping for other projects. Never returns the Git credential.",
       inputSchema: { server_id: z.string() },
     }, async ({ server_id }) => syncMCPSource(ctx, server_id, "pull"));
 
@@ -463,7 +463,7 @@ async function syncMCPSource(ctx: Ctx, serverID: string, action: "pull" | "push"
     const result = await ctx.api.apiJSON<Record<string, unknown>>("POST", "/api/opencode/source-git", {
       server_id: serverID,
       action,
-    });
+    }, action === "pull" ? { timeoutMs: 190_000, retryStaleSocket: false } : undefined);
     const message = typeof result.message === "string" && result.message ? result.message : `Source git ${action} finished.`;
     return ok(message, { result });
   } catch (e) {

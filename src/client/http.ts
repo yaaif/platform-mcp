@@ -5,6 +5,7 @@ import { yaaifFetch } from "./tls.js";
 
 export type ApiRequestOpts = {
   timeoutMs?: number;
+  retryStaleSocket?: boolean;
   headers?: Record<string, string>;
   expectedContext?: {
     subject: string;
@@ -212,7 +213,7 @@ export class ApiClient {
         headers: requestHeaders,
         body: payload,
         timeoutMs: opts?.timeoutMs,
-        retryStaleSocket: !requestHeaders.has("X-Governance-If-Match"),
+        retryStaleSocket: opts?.retryStaleSocket !== false && !requestHeaders.has("X-Governance-If-Match"),
       },
     );
     opts?.onResponse?.(response);
