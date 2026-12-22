@@ -1,3 +1,5 @@
+import { readSourcePackage, withSettings } from "../lib/sourcePackage.js";
+import { registerMcpReleaseTools } from "./registerMcpRelease.js";
 import { packageLaunchReview, writePackageArtifact, resolvePackage, PackageNotFound, type PackageView } from "../lib/packageRegistry.js";
 import { registerCheckedTool } from "./toolRegistry.js";
 import { clientToolCall } from "./opencodeRouters.js";
@@ -36,12 +38,13 @@ const changeFields = {
   revert_sha: sha.optional(),
 };
 
-type SourceBuild = {
+export type SourceBuild = {
   id: string;
   runtime: string;
   state: string;
   commit: string;
   source_id?: string;
+  change_id?: string;
   build_log?: string;
   has_build_log?: boolean;
   deployment_id?: string;
@@ -98,8 +101,10 @@ const dispatchArchive = z.object({
 });
 
 export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
+  registerMcpReleaseTools(server, ctx);
+
   server.registerTool("yaaif_mcp_source_settings", {
-    description: "Read the active tenant's managed MCP Git remote and change policy.",
+    description: "Read the active tenant's managed MCP Git remote, change policy, and what can be built now (builds.ready, builds.compiled_platforms, or the reason and next step).",
     inputSchema: {},
   }, async () => request("GET", "/api/mcp-source-settings"));
 
@@ -109,18 +114,31 @@ export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
   }, async () => request("GET", "/api/mcp-sources"));
 
   server.registerTool("yaaif_mcp_source_create", {
-    description: "Reserve a first-party MCP source project or explicitly adopt a directory. Choose an operation UUID before submitting.",
+    description: "Create a first-party MCP source project, or adopt an existing directory. Uses the tenant's shared repository unless repository asks for a new or existing separate one, which needs the source settings permission. Choose an operation UUID before submitting.",
     inputSchema: {
       name: z.string(),
       directory: z.string().optional(),
       runtime: z.enum(["http", "stdio"]),
       adopt: z.boolean().optional(),
+      repository: z.object({
+        mode: z.enum(["new", "existing"]),
+        provider: z.enum(["github", "gitlab", "bitbucket", "generic"]).optional(),
+        owner: z.string().optional().describe("For new: the organization, group or workspace."),
+        name: z.string().optional().describe("For new: the repository name."),
+        namespace_id: z.number().int().positive().optional().describe("For a new GitLab repository."),
+        remote_url: z.string().optional().describe("For existing: the HTTPS URL, without credentials."),
+        base_branch: z.string().optional(),
+        change_policy: z.enum(["pull_request", "direct"]).optional(),
+        credential_id: z.string().optional().describe("Git credential. Defaults to the tenant's when the host is the same."),
+      }).strict().refine(repo => repo.mode === "new" ? repo.owner && repo.name : repo.remote_url,
+        "Set owner and name for a new repository, or remote_url for an existing one").optional()
+        .describe("Omit to use the shared repository. Without a directory, the project is the whole separate repository."),
       operation_id: operationId,
       expected_scope: reviewedScopeSchema,
     },
   }, async ({expected_scope, ...args}) => writeWithRecovery(
-    `/api/mcp-sources`, args, expected_scope, "yaaif_mcp_source_create_status", {operation_id: args.operation_id},
-    "Reserved a first-party MCP source project.",
+    args.repository ? "/api/mcp-source-repositories" : "/api/mcp-sources", args, expected_scope, "yaaif_mcp_source_create_status", {operation_id: args.operation_id},
+    "Created a first-party MCP source project.",
     result => z.object({id: uuid, name: z.literal(args.name), runtime: z.literal(args.runtime)}).safeParse(result).success,
   ));
 
@@ -444,14 +462,16 @@ export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
   });
 
   server.registerTool("yaaif_mcp_source_install_test", {
-    description: "Publish the stdio build's verified archive through YAAIF Package Registry and install on one explicitly selected test worker.",
+    description: "Publish the stdio build's verified archive through YAAIF Package Registry and install on one explicitly selected test worker. Carries the project's launch settings and .env.example defaults. Settings without a default must be passed in settings.",
     inputSchema: {
       run_id: uuid, worker_id: z.string().trim().min(1), ...launchFields, confirm: z.literal(true),
+      settings: z.record(z.string(), z.string()).optional()
+        .describe("Values for this test, such as TOOL_ALLOWED_ROOT. Use an empty string to leave a setting blank. Never pass a secret."),
       operation_id: uuid.optional().describe("Defaults to the build run ID. Pass the original ID explicitly for a recovery lookup before reading the build."),
       expected_package_id: z.string().trim().min(1).optional(),
       expected_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), expected_scope: reviewedScopeSchema.optional(),
     },
-  }, async ({ run_id, worker_id, interpreter, command_args, operation_id: requestedOperation, expected_package_id, expected_sha256, expected_scope }) => {
+  }, async ({ run_id, worker_id, interpreter, command_args, settings, operation_id: requestedOperation, expected_package_id, expected_sha256, expected_scope }) => {
     const operation_id = requestedOperation ?? run_id;
     const scope = {run_id, worker_id, operation_id};
     const launch = requestedLaunch(interpreter, command_args);
@@ -513,10 +533,20 @@ export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
       } catch (error) {
         if (!(error instanceof PackageNotFound)) throw error;
         if (expected_package_id) return publicationFailure("create_package", error, expected_package_id);
+        // Builds saved without a source project cannot be read back.
+        const source = run.source_id ? await readSourcePackage(ctx.api, run, opts) : undefined;
+        const configured = withSettings(source?.env_template ?? {}, settings);
+        if (configured.undecided.length) {
+          return fail(`This tool needs a value for ${configured.undecided.join(", ")} before the test install. Ask the user, then pass settings.`, {
+            ...scope, code: "settings_required", settings_required: configured.undecided, env_template: configured.env_template, outcome: "not_dispatched",
+          });
+        }
         try {
           pack = await ctx.api.apiJSON<PackageView>("POST", "/api/desktop/tool-packages", {
             tool_key: toolKey, version, display_name: `MCP test ${run.commit.slice(0, 12)}`, enabled: true,
-            auto_install: false, interpreter: interpreter ?? "", command_args: command_args ?? [],
+            auto_install: false, interpreter: interpreter ?? source?.interpreter ?? "", command_args: command_args ?? source?.command_args ?? [],
+            env_template: configured.env_template,
+            ...(source && { capabilities: source.capabilities, timeout_seconds: source.timeout_seconds }),
             git_remote_url: run.remote_url, git_commit_sha: run.commit,
           }, { ...opts, retryStaleSocket: false });
         } catch (createError) {
@@ -524,6 +554,12 @@ export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
           try { pack = await lookup(); }
           catch (lookupError) { return publicationFailure("create_package", lookupError); }
         }
+      }
+      const changedSettings = Object.keys(settings ?? {}).filter(key => (pack.env_template?.[key] ?? "") !== settings![key]);
+      if (changedSettings.length) {
+        return fail(`This build's test package was saved with other values for ${changedSettings.join(", ")}. Start a new build run to test different settings.`, {
+          ...scope, package_id: pack.id, code: "settings_conflict", saved_settings: pack.env_template ?? {}, outcome: "not_dispatched",
+        });
       }
       const packageId = pack.id;
       if (!packageId) return publicationFailure("create_package", new Error("Registry response missing package ID."));

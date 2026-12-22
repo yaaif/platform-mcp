@@ -25,15 +25,14 @@ import { registerFileWorkflowTools } from "./registerFileWorkflows.js";
 import { registerOpsSupportTools } from "./registerOpsSupport.js";
 import { registerApiKeyTools } from "./registerApiKeys.js";
 import { registerMcpSourceTools } from "./registerMcpSource.js";
+import { registerMcpWorkspaceTools } from "./registerMcpWorkspace.js";
 import { registerMcpDeploymentTools } from "./registerMcpDeployments.js";
 import { registerUserTools } from "./registerUsers.js";
 import { registerCredentialTools } from "./registerCredentials.js";
 import { captureTools, parseToolArguments, type PlanCallValidator } from "./toolRegistry.js";
 import { registerOpenCodeTools } from "./opencodeRouters.js";
-import { cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { join, resolve } from "node:path";
+import { scaffoldMcp, scaffoldName } from "../lib/mcpScaffold.js";
 
 export type { Ctx } from "./ctx.js";
 
@@ -65,6 +64,7 @@ function registerFullTools(server: McpServer, ctx: Ctx): void {
   registerMcp(server, ctx);
   registerMcpDeploymentTools(server, ctx);
   registerMcpSourceTools(server, ctx);
+  registerMcpWorkspaceTools(server, ctx);
   registerApiKeyTools(server, ctx);
   registerUserTools(server, ctx);
   registerCredentialTools(server, ctx);
@@ -685,60 +685,44 @@ function registerAmbient(server: McpServer, ctx: Ctx): void {
 
 function registerMcp(server: McpServer, ctx: Ctx): void {
   server.registerTool("yaaif_mcp_scaffold", {
-    description: "Scaffold a new MCP server from official YAA\\F templates into the workspace.",
+    description: "Add an official YAA\\F template: a Go or Python server that runs in the cluster, or a Python desktop tool built as a standalone program for Windows, macOS and Linux.",
     inputSchema: {
       name: z.string(),
-      language: z.enum(["go", "python"]).optional(),
+      kind: z.enum(["server", "desktop"]).optional().describe("server (default) deploys as a container. desktop runs on a user's computer."),
+      language: z.enum(["go", "python"]).optional().describe("For servers. Desktop tools always use Python."),
+      project_directory: z.string().optional().describe("Add the template to this empty project folder, as returned by source_checkout."),
       target_dir: z.string().optional(),
       workspace_root: z.string().optional(),
     },
   }, async (args) => {
     try {
-      let name = args.name.replace(/-mcp-service$/, "");
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) {
-        return fail(`name must be kebab-case: ${name}`);
-      }
-      const lang = args.language || "go";
+      const kind = args.kind ?? "server";
+      const name = scaffoldName(args.name, kind);
       const workspace = args.workspace_root || process.cwd();
-      const parent = args.target_dir
-        ? (args.target_dir.startsWith("/") ? args.target_dir : join(workspace, args.target_dir))
-        : join(workspace, "mcp-servers");
-      const dest = join(parent, `${name}-mcp-service`);
-      if (existsSync(dest)) return fail(`destination already exists: ${dest}`);
-      const repo = lang === "python"
-        ? "https://github.com/yaaif/mcp-server-templates-py.git"
-        : "https://github.com/yaaif/mcp-server-templates-go.git";
-      const tmp = mkdtempSync(join(tmpdir(), "yaaif-mcp-scaffold-"));
-      try {
-        execFileSync("git", ["clone", "--depth", "1", repo, tmp], { stdio: "inherit" });
-        cpSync(tmp, dest, {
-          recursive: true,
-          filter: (src) => !src.includes(`${join(tmp, ".git")}`) && !src.endsWith("/.git"),
-        });
-        rmSync(join(dest, ".git"), { recursive: true, force: true });
-        const renameScript = join(dest, "scripts", "rename-service.sh");
-        if (existsSync(renameScript)) {
-          try { execFileSync("bash", [renameScript, name], { cwd: dest, stdio: "inherit" }); } catch { /* best-effort */ }
-        }
-      } finally {
-        rmSync(tmp, { recursive: true, force: true });
-      }
-      return ok(`Scaffolded MCP service at ${dest}.`, {
-        path: dest,
-        name: `${name}-mcp-service`,
-        language: lang,
-        template: repo,
+      const checkout = args.project_directory !== undefined;
+      const destination = checkout
+        ? resolve(workspace, args.project_directory!)
+        : join(resolve(workspace, args.target_dir || "mcp-servers"), `${name}-mcp-service`);
+      const { start, ...result } = await scaffoldMcp({ name, kind, language: args.language, destination, checkout });
+      const opencode = ctx.cfg.client.id === "opencode";
+      return ok(`Added the template at ${destination}.`, {
+        path: destination, ...result,
         next_steps: [
-          "yaaif_deployment_settings_status (confirm method / gitops health)",
-          "Implement tools from contracts",
-          "Build and push container image",
-          ...(ctx.cfg.client.id === "opencode" ? [
-            "Use yaaif_deployments actions create, deploy and register.",
-            "If the MCP calls platform APIs, use yaaif_api_keys actions create and bind_deployment.",
+          start,
+          `Run the checks in ${destination}: ${result.checks.join(" && ")}`,
+          ...(checkout ? [
+            "Commit the files, then use yaaif_mcp action source_push_preview.",
+          ] : opencode ? [
+            "To build and deploy through YAAIF, create a project with yaaif_mcp action source_create, then use source_checkout and add the template to its project_directory.",
+            "To deploy an image you already have, use yaaif_deployments actions create, deploy and register.",
+          ] : kind === "desktop" ? [
+            "Build on each operating system you support, then publish with yaaif_desktop_tool_package_publish.",
           ] : [
-            "Call yaaif_mcp_deployment_create + deploy + register",
-            "If the MCP calls platform APIs: yaaif_api_key_create + yaaif_api_key_bind_deployment",
+            "Build and push a container image, then call yaaif_mcp_deployment_create + deploy + register.",
           ]),
+          ...(kind === "server" ? [opencode
+            ? "If the MCP calls platform APIs, use yaaif_api_keys actions create and bind_deployment."
+            : "If the MCP calls platform APIs: yaaif_api_key_create + yaaif_api_key_bind_deployment"] : []),
         ],
       });
     } catch (e) { return fail(String(e)); }

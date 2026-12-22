@@ -72,6 +72,8 @@ export declare function encodeMultipart(fields: Record<string, string>, file: {
     buffer: Buffer;
     contentType: string;
 };
+/** Reads the setting names and default values from a .env.example file. */
+export declare function parseEnvExample(text: string): Record<string, string>;
 export declare function listPackableFiles(dir: string, opts?: {
     includeDist?: boolean;
 }): string[];

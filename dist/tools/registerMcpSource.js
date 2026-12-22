@@ -1,3 +1,5 @@
+import { readSourcePackage, withSettings } from "../lib/sourcePackage.js";
+import { registerMcpReleaseTools } from "./registerMcpRelease.js";
 import { packageLaunchReview, writePackageArtifact, resolvePackage, PackageNotFound } from "../lib/packageRegistry.js";
 import { registerCheckedTool } from "./toolRegistry.js";
 import { clientToolCall } from "./opencodeRouters.js";
@@ -71,8 +73,9 @@ const dispatchArchive = z.object({
     archive_format: z.string(), entrypoint: z.string(), interpreter: z.string(), command_args: z.array(z.string()).nullable(),
 });
 export function registerMcpSourceTools(server, ctx) {
+    registerMcpReleaseTools(server, ctx);
     server.registerTool("yaaif_mcp_source_settings", {
-        description: "Read the active tenant's managed MCP Git remote and change policy.",
+        description: "Read the active tenant's managed MCP Git remote, change policy, and what can be built now (builds.ready, builds.compiled_platforms, or the reason and next step).",
         inputSchema: {},
     }, async () => request("GET", "/api/mcp-source-settings"));
     server.registerTool("yaaif_mcp_source_list", {
@@ -80,16 +83,28 @@ export function registerMcpSourceTools(server, ctx) {
         inputSchema: {},
     }, async () => request("GET", "/api/mcp-sources"));
     server.registerTool("yaaif_mcp_source_create", {
-        description: "Reserve a first-party MCP source project or explicitly adopt a directory. Choose an operation UUID before submitting.",
+        description: "Create a first-party MCP source project, or adopt an existing directory. Uses the tenant's shared repository unless repository asks for a new or existing separate one, which needs the source settings permission. Choose an operation UUID before submitting.",
         inputSchema: {
             name: z.string(),
             directory: z.string().optional(),
             runtime: z.enum(["http", "stdio"]),
             adopt: z.boolean().optional(),
+            repository: z.object({
+                mode: z.enum(["new", "existing"]),
+                provider: z.enum(["github", "gitlab", "bitbucket", "generic"]).optional(),
+                owner: z.string().optional().describe("For new: the organization, group or workspace."),
+                name: z.string().optional().describe("For new: the repository name."),
+                namespace_id: z.number().int().positive().optional().describe("For a new GitLab repository."),
+                remote_url: z.string().optional().describe("For existing: the HTTPS URL, without credentials."),
+                base_branch: z.string().optional(),
+                change_policy: z.enum(["pull_request", "direct"]).optional(),
+                credential_id: z.string().optional().describe("Git credential. Defaults to the tenant's when the host is the same."),
+            }).strict().refine(repo => repo.mode === "new" ? repo.owner && repo.name : repo.remote_url, "Set owner and name for a new repository, or remote_url for an existing one").optional()
+                .describe("Omit to use the shared repository. Without a directory, the project is the whole separate repository."),
             operation_id: operationId,
             expected_scope: reviewedScopeSchema,
         },
-    }, async ({ expected_scope, ...args }) => writeWithRecovery(`/api/mcp-sources`, args, expected_scope, "yaaif_mcp_source_create_status", { operation_id: args.operation_id }, "Reserved a first-party MCP source project.", result => z.object({ id: uuid, name: z.literal(args.name), runtime: z.literal(args.runtime) }).safeParse(result).success));
+    }, async ({ expected_scope, ...args }) => writeWithRecovery(args.repository ? "/api/mcp-source-repositories" : "/api/mcp-sources", args, expected_scope, "yaaif_mcp_source_create_status", { operation_id: args.operation_id }, "Created a first-party MCP source project.", result => z.object({ id: uuid, name: z.literal(args.name), runtime: z.literal(args.runtime) }).safeParse(result).success));
     server.registerTool("yaaif_mcp_source_create_status", {
         description: "Find the original project for this creation operation, including an archived project.",
         annotations: { readOnlyHint: true },
@@ -165,8 +180,9 @@ export function registerMcpSourceTools(server, ctx) {
     server.registerTool("yaaif_mcp_source_merge", {
         description: "Merge the numbered GitHub pull request after testing its exact head commit. Supply the tested build run ID for stdio.",
         inputSchema: { ...mergeIdentity, run_id: uuid.optional(), confirm: z.literal(true), expected_scope: reviewedScopeSchema,
-            worker_test: z.object({ worker_run_id: uuid, worker_id: z.string().trim().min(1), tool_name: z.string().trim().min(1).max(256) }).strict().optional()
-                .describe("For stdio, provide the successful desktop MCP call run, actual worker, and remote tool name."),
+            worker_test: z.object({ worker_run_id: uuid, worker_id: z.string().trim().min(1), tool_name: z.string().trim().min(1).max(256),
+                archive_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().optional()
+                .describe("For stdio, pass worker_receipt from the successful desktop mcp_tool_call."),
         },
     }, async ({ source_id, expected_scope, ...input }) => {
         // The deployment service checks the worker run under the caller's desktop RBAC.
@@ -188,7 +204,7 @@ export function registerMcpSourceTools(server, ctx) {
             state: z.literal("merged"), merge_commit: sha }).safeParse(result).success, headers);
     });
     server.registerTool("yaaif_mcp_source_merge_status", {
-        description: "Verify the numbered GitHub pull request, tested head and merge commit after an interrupted merge.",
+        description: "Read the numbered pull request, merge commit and retained test evidence after an interrupted merge.",
         annotations: { readOnlyHint: true },
         inputSchema: { ...mergeIdentity, expected_scope: reviewedScopeSchema },
     }, async ({ source_id, expected_scope, ...identity }) => {
@@ -424,14 +440,16 @@ export function registerMcpSourceTools(server, ctx) {
         }
     });
     server.registerTool("yaaif_mcp_source_install_test", {
-        description: "Publish the stdio build's verified archive through YAAIF Package Registry and install on one explicitly selected test worker.",
+        description: "Publish the stdio build's verified archive through YAAIF Package Registry and install on one explicitly selected test worker. Carries the project's launch settings and .env.example defaults. Settings without a default must be passed in settings.",
         inputSchema: {
             run_id: uuid, worker_id: z.string().trim().min(1), ...launchFields, confirm: z.literal(true),
+            settings: z.record(z.string(), z.string()).optional()
+                .describe("Values for this test, such as TOOL_ALLOWED_ROOT. Use an empty string to leave a setting blank. Never pass a secret."),
             operation_id: uuid.optional().describe("Defaults to the build run ID. Pass the original ID explicitly for a recovery lookup before reading the build."),
             expected_package_id: z.string().trim().min(1).optional(),
             expected_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), expected_scope: reviewedScopeSchema.optional(),
         },
-    }, async ({ run_id, worker_id, interpreter, command_args, operation_id: requestedOperation, expected_package_id, expected_sha256, expected_scope }) => {
+    }, async ({ run_id, worker_id, interpreter, command_args, settings, operation_id: requestedOperation, expected_package_id, expected_sha256, expected_scope }) => {
         const operation_id = requestedOperation ?? run_id;
         const scope = { run_id, worker_id, operation_id };
         const launch = requestedLaunch(interpreter, command_args);
@@ -495,10 +513,20 @@ export function registerMcpSourceTools(server, ctx) {
                     throw error;
                 if (expected_package_id)
                     return publicationFailure("create_package", error, expected_package_id);
+                // Builds saved without a source project cannot be read back.
+                const source = run.source_id ? await readSourcePackage(ctx.api, run, opts) : undefined;
+                const configured = withSettings(source?.env_template ?? {}, settings);
+                if (configured.undecided.length) {
+                    return fail(`This tool needs a value for ${configured.undecided.join(", ")} before the test install. Ask the user, then pass settings.`, {
+                        ...scope, code: "settings_required", settings_required: configured.undecided, env_template: configured.env_template, outcome: "not_dispatched",
+                    });
+                }
                 try {
                     pack = await ctx.api.apiJSON("POST", "/api/desktop/tool-packages", {
                         tool_key: toolKey, version, display_name: `MCP test ${run.commit.slice(0, 12)}`, enabled: true,
-                        auto_install: false, interpreter: interpreter ?? "", command_args: command_args ?? [],
+                        auto_install: false, interpreter: interpreter ?? source?.interpreter ?? "", command_args: command_args ?? source?.command_args ?? [],
+                        env_template: configured.env_template,
+                        ...(source && { capabilities: source.capabilities, timeout_seconds: source.timeout_seconds }),
                         git_remote_url: run.remote_url, git_commit_sha: run.commit,
                     }, { ...opts, retryStaleSocket: false });
                 }
@@ -512,6 +540,12 @@ export function registerMcpSourceTools(server, ctx) {
                         return publicationFailure("create_package", lookupError);
                     }
                 }
+            }
+            const changedSettings = Object.keys(settings ?? {}).filter(key => (pack.env_template?.[key] ?? "") !== settings[key]);
+            if (changedSettings.length) {
+                return fail(`This build's test package was saved with other values for ${changedSettings.join(", ")}. Start a new build run to test different settings.`, {
+                    ...scope, package_id: pack.id, code: "settings_conflict", saved_settings: pack.env_template ?? {}, outcome: "not_dispatched",
+                });
             }
             const packageId = pack.id;
             if (!packageId)

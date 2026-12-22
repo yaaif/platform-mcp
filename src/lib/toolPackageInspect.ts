@@ -488,9 +488,13 @@ function pythonEntryCandidates(dir: string): string[] {
 }
 
 function envFromExample(path: string): Record<string, string> {
-  if (!existsSync(path)) return {};
+  return existsSync(path) ? parseEnvExample(readFileSync(path, "utf8")) : {};
+}
+
+/** Reads the setting names and default values from a .env.example file. */
+export function parseEnvExample(text: string): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const raw of readFileSync(path, "utf8").split(/\r?\n/)) {
+  for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
     const idx = line.indexOf("=");

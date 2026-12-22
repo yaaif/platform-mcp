@@ -573,25 +573,19 @@ export function registerMcpDeploymentTools(server: McpServer, ctx: Ctx): void {
   if (ctx.cfg.client.id === "opencode") {
     server.registerTool("yaaif_mcp_source_pull", {
       description:
-        "Clone or update an MCP server in the OpenCode workspace. Uses tenant MCP Git settings for managed projects or the server's Git mapping for other projects. Never returns the Git credential.",
+        "Clone or update a deployed MCP server in the OpenCode workspace by server ID. For a source project, use source_checkout. Uses tenant MCP Git settings for managed projects or the server's Git mapping for other projects. Never returns the Git credential.",
       inputSchema: { server_id: z.string() },
-    }, async ({ server_id }) => syncMCPSource(ctx, server_id, "pull"));
-
-    server.registerTool("yaaif_mcp_source_push", {
-      description:
-        "Push the current branch of an MCP server's OpenCode project to its git remote using the mapped Git PAT. Never returns the token. Image build and redeploy stay separate.",
-      inputSchema: { server_id: z.string() },
-    }, async ({ server_id }) => syncMCPSource(ctx, server_id, "push"));
+    }, async ({ server_id }) => pullMCPSource(ctx, server_id));
   }
 }
 
-async function syncMCPSource(ctx: Ctx, serverID: string, action: "pull" | "push") {
+async function pullMCPSource(ctx: Ctx, serverID: string) {
   try {
     const result = await ctx.api.apiJSON<Record<string, unknown>>("POST", "/api/opencode/source-git", {
       server_id: serverID,
-      action,
-    }, action === "pull" ? { timeoutMs: 190_000, retryStaleSocket: false } : undefined);
-    const message = typeof result.message === "string" && result.message ? result.message : `Source git ${action} finished.`;
+      action: "pull",
+    }, { timeoutMs: 190_000, retryStaleSocket: false });
+    const message = typeof result.message === "string" && result.message ? result.message : "Source git pull finished.";
     return ok(message, { result });
   } catch (e) {
     return fail(String(e));
