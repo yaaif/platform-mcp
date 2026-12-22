@@ -46,3 +46,23 @@ test("structured diagnostics cannot create unbounded tool error output", () => {
   assert.equal(error.files.length,50);
   assert.equal(error.files[0].length,512);
 });
+
+test("refused calls tell the model the next step", async t => {
+  let status = 403;
+  const server = createServer((_req, res) => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end('{"error":"forbidden: missing permission api.skills.write"}');
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+  const api = new ApiClient({ apiBaseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` } as Config,
+    { accessToken: async () => ({ token: "fixture", session: { tenant_id: "t" } }) } as AuthClient);
+  const call = () => api.apiJSON("POST", "/api/x", {});
+  await assert.rejects(call, /failed \(403\): .*api\.skills\.write[\s\S]*do not retry[\s\S]*administrator/);
+  status = 401;
+  await assert.rejects(call, /yaaif_login_device/);
+  status = 413;
+  await assert.rejects(call, /split it into smaller files/);
+  status = 409;
+  await assert.rejects(call, (error: Error) => !error.message.includes("Next step"));
+});

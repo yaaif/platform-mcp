@@ -20,6 +20,11 @@ export type ApiFormFile = {
  * stack trace can be many kilobytes, so keep the start and say what was cut.
  */
 export declare function boundedErrorText(text: string, max?: number): string;
+/**
+ * What to do about a refused call, for the model and through it the user.
+ * Without it a model retries a 403 or resends the same oversized content.
+ */
+export declare function refusalHint(status: number): string;
 export declare class ApiContextChangedError extends Error {
     constructor();
 }

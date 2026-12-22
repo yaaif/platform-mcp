@@ -20,6 +20,22 @@ export function boundedErrorText(text, max = MAX_ERROR_TEXT) {
         return trimmed;
     return `${trimmed.slice(0, max)}… [truncated ${trimmed.length - max} chars]`;
 }
+/**
+ * What to do about a refused call, for the model and through it the user.
+ * Without it a model retries a 403 or resends the same oversized content.
+ */
+export function refusalHint(status) {
+    switch (status) {
+        case 401:
+            return "\nNext step: the platform did not accept the sign-in. Call yaaif_whoami; if it reports signed out, call yaaif_login_device and show the user the link and code.";
+        case 403:
+            return "\nNext step: do not retry or work around this. The user's role or the active tenant does not allow it. Check the tenant with yaaif_whoami, then tell the user which permission is missing (if named above) and that an administrator can add it to their role.";
+        case 413:
+            return "\nNext step: do not resend the same content. It is too large for one call; split it into smaller files or calls, or ask the user what to leave out.";
+        default:
+            return "";
+    }
+}
 export class ApiContextChangedError extends Error {
     constructor() { super("Request identity, tenant, profile or platform changed before request dispatch"); }
 }
@@ -152,7 +168,7 @@ export class ApiClient {
             }
         }
         if (!response.ok) {
-            throw new ApiHttpError(`GET ${path} failed (${response.status}): ${text.trim()}${truncated ? "…" : ""}`, response.status);
+            throw new ApiHttpError(`GET ${path} failed (${response.status}): ${text.trim()}${truncated ? "…" : ""}${refusalHint(response.status)}`, response.status);
         }
         return { text, truncated };
     }
@@ -267,7 +283,7 @@ export class ApiClient {
                 }
                 catch { /* Non-JSON gateway errors keep the bounded text message. */ }
             }
-            throw new ApiHttpError(`${method} ${path} failed (${res.status}): ${boundedErrorText(text)}`, res.status, payload);
+            throw new ApiHttpError(`${method} ${path} failed (${res.status}): ${boundedErrorText(text)}${refusalHint(res.status)}`, res.status, payload);
         }
         if (!text.trim() || res.status === 204)
             return undefined;

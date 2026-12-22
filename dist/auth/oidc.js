@@ -709,7 +709,7 @@ export class AuthClient {
                     assertOwned();
                     await target.store.clear();
                 }
-                throw new ReauthRequiredError(`token refresh failed; call yaaif_login again (${String(e)})`);
+                throw new ReauthRequiredError(`token refresh failed; call yaaif_login_device (${String(e)})`);
             }
         });
     }
