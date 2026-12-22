@@ -1,3 +1,4 @@
+import { type ApiRequestOpts } from "../client/http.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { type Ctx } from "./ctx.js";
@@ -26,6 +27,14 @@ export type SourceBuild = {
     artifact_name: string;
     archive_format: string;
     entrypoint: string;
+    /** Processor type of a compiled program. Absent for a source package. */
+    arch?: string;
+    /** Set for builds from the tenant's own machines: signed, notarized or unsigned. */
+    signing?: string;
 };
+/** The platform sets the real limit (200 MB by default). This only bounds memory. */
+export declare const maxArchive: number;
+/** Downloads a build's archive and checks it against the recorded digest. */
+export declare function buildArchive(api: Ctx["api"], run: SourceBuild, opts: ApiRequestOpts): Promise<Buffer>;
 export declare function registerMcpSourceTools(server: McpServer, ctx: Ctx): void;
 export {};

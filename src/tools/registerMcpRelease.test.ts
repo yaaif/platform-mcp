@@ -19,7 +19,7 @@ type Handler = (args: Record<string, unknown>) => Promise<CallToolResult>;
 function registry() {
   const archives: Record<string, Buffer> = { [linux]: Buffer.from("linux program"), [windows]: Buffer.from("windows program") };
   const build = (id: string, platform: string) => ({ id, source_id, commit, platform, runtime: "stdio", state: "artifact_ready", remote_url: "https://git.example/repo.git",
-    artifact_sha256: sha256(archives[id]), artifact_name: "mcp.zip", archive_format: "zip", entrypoint: `tool-${platform}` } as Record<string, any>);
+    artifact_sha256: sha256(archives[id]), artifact_name: "mcp.zip", archive_format: "zip", entrypoint: `tool-${platform}`, arch: "arm64" } as Record<string, any>);
   const state = {
     builds: { [linux]: build(linux, "linux"), [windows]: build(windows, "windows") } as Record<string, Record<string, any>>, archives,
     files: {
@@ -92,6 +92,7 @@ test("a release publishes every operating system once with the project's setting
   const released = await publish({ TOOL_READ_ONLY: "false" });
   assert.equal(released.error, false, released.text);
   assert.deepEqual(state.writes, ["create", "linux", "windows"]);
+  assert.deepEqual(state.pack!.artifacts.map((item: { arch: string }) => item.arch), ["arm64", "arm64"]);
   assert.equal(state.pack!.tool_key, "orders.mcp");
   assert.equal(state.pack!.version, "1.2.0");
   assert.equal(state.pack!.git_commit_sha, commit);

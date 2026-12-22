@@ -7,12 +7,11 @@ import { readSourcePackage, withSettings, type SourcePackage } from "../lib/sour
 import { clientToolCall } from "./opencodeRouters.js";
 import { pinnedRequestOptions, reviewedScope, reviewedScopeSchema, type Ctx } from "./ctx.js";
 import { fail, ok } from "./helpers.js";
-import type { SourceBuild } from "./registerMcpSource.js";
+import { buildArchive, type SourceBuild } from "./registerMcpSource.js";
 
 const uuid = z.guid();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const buildPath = (id: string) => `/api/mcp-source-builds/${encodeURIComponent(id)}`;
-const maxArchive = 40 << 20;
 
 type Release = {
   builds: SourceBuild[];
@@ -91,6 +90,7 @@ export function registerMcpReleaseTools(server: McpServer, ctx: Ctx): void {
   const describe = ({ builds, launch, existing, release_hash, undecided }: Release) => ({
     release_hash, commit: builds[0].commit, ...launch,
     platforms: builds.map(run => ({ platform: run.platform, run_id: run.id, sha256: run.artifact_sha256,
+      ...(run.arch && { arch: run.arch }), ...(run.signing && { signing: run.signing }),
       published: Boolean(existing?.artifacts?.some(item => item.platform === run.platform)) })),
     ...(existing && { package_id: existing.id }),
     ...(undecided.length && { settings_without_default: undecided }),
@@ -176,13 +176,10 @@ export function registerMcpReleaseTools(server: McpServer, ctx: Ctx): void {
     };
 
     // Check every archive first, so a damaged one can't leave a half-published version.
-    const archives: Buffer[] = [];
+    // They are read again for the upload: holding three at once could use up the workspace's memory.
     for (const run of builds) {
-      try {
-        const archive = Buffer.from(await ctx.api.apiBytes(`${buildPath(run.id)}/artifact`, maxArchive, opts));
-        if (createHash("sha256").update(archive).digest("hex") !== run.artifact_sha256) throw new Error("the archive does not match its recorded digest");
-        archives.push(archive);
-      } catch (error) { return refused(new ReleaseRefused(`The ${run.platform} archive could not be used: ${String(error)}. Build it again.`, { run_id: run.id })); }
+      try { await buildArchive(ctx.api, run, opts); }
+      catch (error) { return refused(new ReleaseRefused(`The ${run.platform} archive could not be used: ${String(error)}. Build it again.`, { run_id: run.id })); }
     }
 
     let pack = release.existing;
@@ -196,15 +193,16 @@ export function registerMcpReleaseTools(server: McpServer, ctx: Ctx): void {
         completed_steps.push("create_package");
       } catch (error) { return stopped("create_package", error); }
     }
-    for (const [index, run] of builds.entries()) {
+    for (const run of builds) {
       if (pack.artifacts?.some(item => item.platform === run.platform)) continue;
       try {
+        const body = await buildArchive(ctx.api, run, opts);
         // Each upload moves the revision, so read the one to write against.
         const current = await ctx.api.apiJSON<PackageView>("GET", `/api/desktop/tool-packages/${encodeURIComponent(packageId!)}`, undefined, opts);
         if (!sameLaunch(current, launch, run.commit)) throw new Error("someone changed the package during the release");
         await writePackageArtifact(ctx.api, packageId!, current.revision, launch.version, "absent",
-          { platform: run.platform, archive_format: run.archive_format, entrypoint: run.entrypoint },
-          { filename: run.artifact_name, body: archives[index], contentType: "application/octet-stream" }, opts);
+          { platform: run.platform, archive_format: run.archive_format, entrypoint: run.entrypoint, arch: run.arch },
+          { filename: run.artifact_name, body, contentType: "application/octet-stream" }, opts);
         completed_steps.push(`upload_${run.platform}`);
       } catch (error) { return stopped(`upload_${run.platform}`, error); }
     }

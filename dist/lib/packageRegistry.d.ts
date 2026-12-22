@@ -48,5 +48,6 @@ export declare function writePackageArtifact(api: ApiClient, packageId: string, 
     platform: string;
     archive_format: string;
     entrypoint: string;
+    arch?: string;
 }, file: ApiFormFile, opts?: ApiRequestOpts): Promise<unknown>;
 export {};

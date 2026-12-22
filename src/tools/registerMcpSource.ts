@@ -56,7 +56,22 @@ export type SourceBuild = {
   artifact_name: string;
   archive_format: string;
   entrypoint: string;
+  /** Processor type of a compiled program. Absent for a source package. */
+  arch?: string;
+  /** Set for builds from the tenant's own machines: signed, notarized or unsigned. */
+  signing?: string;
 };
+
+/** The platform sets the real limit (200 MB by default). This only bounds memory. */
+export const maxArchive = 512 << 20;
+const archiveTimeoutMs = 5 * 60_000;
+
+/** Downloads a build's archive and checks it against the recorded digest. */
+export async function buildArchive(api: Ctx["api"], run: SourceBuild, opts: ApiRequestOpts): Promise<Buffer> {
+  const archive = await api.apiBytes(`${buildPath(run.id)}/artifact`, maxArchive, { ...opts, timeoutMs: archiveTimeoutMs });
+  if (createHash("sha256").update(archive).digest("hex") !== run.artifact_sha256) throw new Error("the archive does not match its recorded digest");
+  return archive;
+}
 
 const launchFields = {
   interpreter: z.string().optional(),
@@ -509,10 +524,9 @@ export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
       if (expected_sha256 && run.artifact_sha256 !== expected_sha256) {
         return fail("The build archive changed since review.", {...scope, code: "artifact_conflict"});
       }
-      const archive = await ctx.api.apiBytes(`${buildPath(run_id)}/artifact`, 40 << 20, opts);
-      if (createHash("sha256").update(archive).digest("hex") !== run.artifact_sha256) {
-        return fail("The package archive does not match the recorded build digest.");
-      }
+      let archive: Buffer;
+      try { archive = await buildArchive(ctx.api, run, opts); }
+      catch (error) { return fail(`The package archive could not be used: ${String(error)}`); }
       const reviewed = reviewedArchive(run, launch);
       const { tool_key: toolKey, version } = reviewed;
       const packageStatus = (packageId?: string) => clientToolCall(ctx.cfg.client.id, "yaaif_mcp_source_test_package_status", {
@@ -575,7 +589,7 @@ export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
       if (state === "awaiting_upload") {
         try {
           await writePackageArtifact(ctx.api, packageId, pack.revision, version, "absent",
-            { platform: run.platform, archive_format: run.archive_format, entrypoint: run.entrypoint },
+            { platform: run.platform, archive_format: run.archive_format, entrypoint: run.entrypoint, arch: run.arch },
             { filename: run.artifact_name, body: archive, contentType: "application/octet-stream" }, opts);
         } catch (error) {
           if (!(error instanceof ApiHttpError) || error.status !== 409) return publicationFailure("upload_artifact", error, packageId);

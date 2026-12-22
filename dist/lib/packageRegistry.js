@@ -75,6 +75,8 @@ export function writePackageArtifact(api, packageId, revision, version, previous
     if (!revision || !Number.isSafeInteger(revision) || revision < 1) {
         throw new Error("The registry did not return a valid saved revision. Review the package before uploading.");
     }
+    const { arch, ...required } = fields;
+    const uploadFields = { ...required, ...(arch && { arch }) };
     const path = `/api/desktop/tool-packages/${encodeURIComponent(packageId)}/revisions/${revision}/artifacts/${encodeURIComponent(fields.platform)}`;
-    return api.apiForm("PUT", path, { ...fields, previous_sha256: previousSha256, expected_package_version: version }, file, { ...opts, retryStaleSocket: false });
+    return api.apiForm("PUT", path, { ...uploadFields, previous_sha256: previousSha256, expected_package_version: version }, file, { ...opts, retryStaleSocket: false });
 }
