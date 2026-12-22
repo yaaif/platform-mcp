@@ -37,6 +37,24 @@ test("scaffold keeps dotfiles, renames the template and records its commit", asy
   await assert.rejects(scaffoldMcp({ name: "orders", kind: "server", destination, repository }), /already exists/);
 });
 
+test("a renamed Go template is formatted", async t => {
+  const { root, repository } = await template(t, "printf 'package main\\nfunc main() {\\nx := 1\\n_ = x\\n}\\n' > main.go\n");
+  const destination = join(root, "orders");
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "gofmt"), "#!/bin/sh\n[ \"$*\" = '-w .' ] && echo '// formatted' >> main.go\n");
+  await chmod(join(bin, "gofmt"), 0o755);
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; });
+  process.env.PATH = `${bin}:${path}`;
+  const result = await scaffoldMcp({ name: "orders", kind: "server", destination, repository });
+  assert.match(await readFile(join(destination, "main.go"), "utf8"), /formatted/);
+  assert.equal("note" in result, false);
+  await writeFile(join(bin, "gofmt"), "#!/bin/sh\nexit 1\n");
+  const unformatted = await scaffoldMcp({ name: "orders", kind: "server", destination: join(root, "second"), repository });
+  assert.match(String(unformatted.note), /gofmt -w/);
+});
+
 test("scaffold fills an empty checkout folder and refuses one with files", async t => {
   const { root, repository } = await template(t, "true\n");
   const checkout = join(root, "checkout");

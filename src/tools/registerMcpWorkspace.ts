@@ -22,6 +22,8 @@ type BundleChange = {
   review_url?: string; review_state?: string; review_number?: number; review_error?: string;
 };
 
+const MAX_LISTED = 60;
+
 const pushFields = {
   source_id: uuid.optional(),
   directory: z.string().optional().describe("The directory returned by source_checkout."),
@@ -90,13 +92,19 @@ export function registerMcpWorkspaceTools(server: McpServer, ctx: Ctx): void {
         { change_id: change, title, commit: local.commit, bundle_base64 }, { ...pinned, ...gitTimeout });
       change = preview.change_id;
       await saveChange(local.root, local.branch, change);
+      // OpenCode cuts long results at the end. The diff is in the checkout, so
+      // leave it out, and put the call to make first.
+      const { diff: _diff, diff_truncated: _truncated, ...result } = preview;
       return ok("Checked the commits. Review them, then push with the call below.", {
-        result: preview, expected_scope: scope,
-        ...(local.uncommitted.length && { left_uncommitted: local.uncommitted.slice(0, 20) }),
         next_calls: [clientToolCall(ctx.cfg.client.id, "yaaif_mcp_source_push", {
           source_id, directory: local.root, change_id: change, title, commit: preview.commit, expected_head: preview.expected_head,
           preview_hash: preview.preview_hash, reviewed_branch: preview.branch, expected_scope: scope, confirm: true,
         })],
+        expected_scope: scope,
+        result: { ...result, commits: preview.commits.slice(-MAX_LISTED), commit_count: preview.commits.length,
+          files: preview.files.slice(0, MAX_LISTED), file_count: preview.files.length },
+        show_diff: `git -C ${JSON.stringify(local.root)} diff ${preview.expected_head || `origin/${preview.base_branch}`}...${preview.commit}`,
+        ...(local.uncommitted.length && { left_uncommitted: local.uncommitted.slice(0, 20) }),
       });
     } catch (error) { return fail(String(error)); }
   });
@@ -143,7 +151,7 @@ export function registerMcpWorkspaceTools(server: McpServer, ctx: Ctx): void {
       await recordPush(root, result.branch, commit).catch(() => {});
       await saveChange(root, branch, change_id).catch(() => {});
       return ok("Pushed the reviewed commits.", {
-        result: { ...result, diff: undefined }, ...receipt,
+        result: { ...result, diff: undefined, commits: undefined, files: undefined }, ...receipt,
         ...(result.review_error && { partial_success: true, completed_steps: ["push"], failed_step: "open_review", next_calls: [check] }),
         next_steps: [`Build and test this exact commit with source_rebuild_test${isReview ? ", passing the same change_id" : ""}.`],
       });

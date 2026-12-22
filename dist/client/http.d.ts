@@ -51,6 +51,7 @@ export declare class ApiClient {
     readonly cfg: Config;
     private readonly auth;
     private readonly pinnedContext?;
+    private grant?;
     constructor(cfg: Config, auth: AuthClient, pinnedContext?: RequestContext | undefined);
     agentJSON<T = unknown>(method: string, path: string, body?: unknown, opts?: ApiRequestOpts): Promise<T>;
     connectAgentMCP(opts: ApiRequestOpts, signal?: AbortSignal): Promise<Client>;
@@ -70,6 +71,11 @@ export declare class ApiClient {
     private readBytes;
     apiForm<T = unknown>(method: string, path: string, fields: Record<string, string>, file: ApiFormFile, opts?: ApiRequestOpts): Promise<T>;
     private authHeaders;
+    /**
+     * The signed grant the platform requires for any tenant other than the one in
+     * the user's token. It checks the user's membership when it issues the grant.
+     */
+    private tenantGrant;
     private doPublicJSON;
     private doJSON;
     private doForm;

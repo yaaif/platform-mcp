@@ -52,9 +52,10 @@ async function loadLastTenantId(ctx: Ctx): Promise<string> {
 
 async function activateTenant(ctx: Ctx, tenantId: string, tenantName?: string) {
   const sess = await ctx.auth.setTenant(tenantId, tenantName);
-  const activated = await ctx.api.apiJSON("POST", "/api/users/me/active-tenant", {
-    tenant_id: tenantId,
-  });
+  // The signed grant is a credential: keep it out of the tool result.
+  const { tenant_context: _grant, ...activated } = (await ctx.api.apiJSON<Record<string, unknown> | undefined>(
+    "POST", "/api/users/me/active-tenant", { tenant_id: tenantId },
+  )) ?? {};
   return { sess, activated };
 }
 

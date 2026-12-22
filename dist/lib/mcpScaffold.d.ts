@@ -12,6 +12,7 @@ export type ScaffoldInput = {
 };
 export declare function scaffoldName(raw: string, kind: McpKind): string;
 export declare function scaffoldMcp(input: ScaffoldInput): Promise<{
+    note?: string | undefined;
     checks: string[];
     start: string;
     container_port?: number | undefined;

@@ -30,6 +30,23 @@ function isTenantBootstrapPath(path: string): boolean {
   );
 }
 
+/** Grants are renewed this long before they expire. */
+const GRANT_RENEWAL_MS = 60_000;
+
+/**
+ * The user and home tenant an access token was issued for. The platform checks
+ * the signature; this only decides whether a tenant grant is needed.
+ */
+function tokenIdentity(token: string): { subject: string; tenant: string } | undefined {
+  try {
+    const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
+    if (typeof claims.sub !== "string" || !claims.sub) return undefined;
+    return { subject: claims.sub, tenant: typeof claims.platform_tenant_id === "string" ? claims.platform_tenant_id.trim() : "" };
+  } catch {
+    return undefined;
+  }
+}
+
 const MAX_ERROR_TEXT = 500;
 
 /**
@@ -100,6 +117,8 @@ export class ApiHttpError extends Error {
 }
 
 export class ApiClient {
+  private grant?: { key: string; value: string; renewAt: number };
+
   constructor(
     readonly cfg: Config,
     private readonly auth: AuthClient,
@@ -125,6 +144,7 @@ export class ApiClient {
         new Headers(opts.headers).forEach((value, key) => headers.set(key, value));
         headers.set("Authorization", auth.Authorization);
         headers.set("X-Tenant-ID", auth["X-Tenant-ID"]);
+        if (auth["X-YAAIF-Tenant-Context"]) headers.set("X-YAAIF-Tenant-Context", auth["X-YAAIF-Tenant-Context"]);
         return yaaifFetch(input, {
           ...init, headers, streamResponse: true, timeoutMs: opts.timeoutMs, retryStaleSocket: false, retries: 0,
         });
@@ -293,7 +313,35 @@ export class ApiClient {
       Accept: "application/json",
     };
     if (tenantId) headers["X-Tenant-ID"] = tenantId;
+    if (tenantId && !isTenantBootstrapPath(path)) {
+      const grant = await this.tenantGrant(token, tenantId, headers);
+      if (grant) headers["X-YAAIF-Tenant-Context"] = grant;
+    }
     return headers;
+  }
+
+  /**
+   * The signed grant the platform requires for any tenant other than the one in
+   * the user's token. It checks the user's membership when it issues the grant.
+   */
+  private async tenantGrant(token: string, tenant: string, auth: Record<string, string>): Promise<string | undefined> {
+    const identity = tokenIdentity(token);
+    if (!identity || identity.tenant.toLowerCase() === tenant.toLowerCase()) return undefined;
+    const key = JSON.stringify([this.cfg.apiBaseUrl, identity.subject, tenant]);
+    if (this.grant?.key === key && Date.now() < this.grant.renewAt) return this.grant.value;
+    const path = "/api/users/me/active-tenant";
+    const issued = await this.parseJSON<{ tenant_id?: string; tenant_context?: string; expires_at?: string }>("POST", path,
+      await yaaifFetch(`${this.cfg.apiBaseUrl}${path}`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ tenant_id: tenant, remember: false }),
+      }));
+    if (issued?.tenant_id !== tenant || !issued.tenant_context) {
+      throw new Error("The platform did not authorize the selected tenant. Check it with yaaif_whoami and select one with yaaif_set_tenant.");
+    }
+    const renewAt = Date.parse(issued.expires_at ?? "") - GRANT_RENEWAL_MS;
+    this.grant = Number.isFinite(renewAt) ? { key, value: issued.tenant_context, renewAt } : undefined;
+    return issued.tenant_context;
   }
 
   private async doPublicJSON<T>(

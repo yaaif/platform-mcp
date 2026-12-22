@@ -83,14 +83,30 @@ export async function scaffoldMcp(input: ScaffoldInput) {
     } catch (error) {
       throw new Error(`The template was not added, because its rename script failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    const formatted = await formatRenamed(source, language, join(temporary, "venv"));
     await mkdir(destination, { recursive: true });
     // GitHub reads workflows only at the top of a repository.
     if (input.checkout && !await isRepositoryRoot(destination)) await rm(join(source, ".github"), { recursive: true, force: true });
     await cp(source, destination, { recursive: true });
     return { name: `${name}-mcp-service`, kind: input.kind, language, template: template.repository, template_commit: commit,
-      ...(template.port && { container_port: template.port, mcp_path: "/mcp" }), checks: template.checks, start: template.start };
+      ...(template.port && { container_port: template.port, mcp_path: "/mcp" }), checks: template.checks, start: template.start,
+      ...(!formatted && { note: `Format the project before the checks: ${language === "go" ? "gofmt -w ." : "uv run ruff format ."}` }) };
   } finally {
     await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+/**
+ * A new name changes line lengths and the order of imports, so a renamed
+ * template can fail its own format check. Formatting needs the project's tools.
+ */
+async function formatRenamed(source: string, language: McpLanguage, venv: string): Promise<boolean> {
+  try {
+    if (language === "go") await runCommand("gofmt", ["-w", "."], source);
+    else await runCommand("uv", ["run", "--locked", "ruff", "format", "."], source, { ...process.env, UV_PROJECT_ENVIRONMENT: venv });
+    return true;
+  } catch {
+    return false;
   }
 }
 

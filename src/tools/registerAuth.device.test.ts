@@ -13,7 +13,7 @@ import { clientDescriptor, loadConfig } from "../config.js";
 import { registerAuthTools } from "./registerAuth.js";
 import type { Ctx } from "./ctx.js";
 
-async function fixture() {
+async function fixture(tenants: object[] = []) {
   let starts = 0;
   const server = http.createServer((req, res) => {
     req.resume(); req.on("end", () => {
@@ -33,7 +33,9 @@ async function fixture() {
   const handlers = new Map<string, (input: Record<string, unknown>) => Promise<any>>();
   const registration = { registerTool: (name: string, _schema: unknown, handler: any) => handlers.set(name, handler) } as unknown as McpServer;
   const ctx = { cfg, auth, telemetry: { increment: async () => {} }, profiles: {},
-    api: { apiJSON: async () => [] } } as unknown as Ctx;
+    api: { apiJSON: async (_method: string, path: string) =>
+      path.endsWith("/active-tenant") ? { tenant_id: "t-1", tenant_context: "secret-grant", role: "ADMIN" } :
+      path.endsWith("/tenants") ? tenants : [] } } as unknown as Ctx;
   registerAuthTools(registration, ctx);
   const call = (name: string, input = {}) => handlers.get(name)!(input);
   return { call, auth, store, starts: () => starts,
@@ -100,5 +102,15 @@ test("a valid saved session completes login without returning verification field
     assert.equal(result.structuredContent.status, "complete"); assert.equal(f.starts(), 0);
     assert.equal(result.structuredContent.tenant_id, "chosen");
     assert.equal(result.structuredContent.user_code, undefined);
+  } finally { await f.close(); }
+});
+
+test("switching tenant does not show the signed grant", async () => {
+  const f = await fixture([{ tenant_id: "t-1", tenant_name: "One", status: "active" }]);
+  try {
+    f.auth.setTenant = async () => ({ tenant_id: "t-1" }) as never;
+    const result = await f.call("yaaif_set_tenant", { tenant_id: "t-1" });
+    assert.equal(result.structuredContent.activated.role, "ADMIN");
+    assert.ok(!JSON.stringify(result).includes("secret-grant"));
   } finally { await f.close(); }
 });

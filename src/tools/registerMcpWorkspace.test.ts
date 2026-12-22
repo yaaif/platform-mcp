@@ -57,7 +57,8 @@ async function workspace(t: TestContext, reply: (call: Call) => unknown) {
 
 const accept = ({ path, body }: Call) => path.includes("/bundle/")
   ? { branch: `yaaif/${source}/${body!.change_id}`, base_branch: "main", change_id: body!.change_id, expected_head: body!.expected_head ?? "",
-      preview_hash: "h", commit: body!.commit, commits: [], files: [], review_state: "open" }
+      preview_hash: "h", commit: body!.commit, commits: [{ subject: "one" }], review_state: "open",
+      files: Array.from({ length: 900 }, (_, i) => ({ path: `servers/orders/file-${i}.go`, status: "A" })), diff: "+line\n".repeat(50_000) }
   : { review: { state: "open" } };
 
 test("previews and pushes the local commits as a Git bundle", async t => {
@@ -65,6 +66,11 @@ test("previews and pushes the local commits as a Git bundle", async t => {
   const first = await commit("one.txt", "one");
   const preview = await call("yaaif_mcp_source_push_preview", { source_id: source, directory: checkout, title: "Add one" });
   assert.equal(preview.error, false, JSON.stringify(preview.data));
+  // OpenCode cuts long results, so a new project must not push the next call out of view.
+  assert.ok(JSON.stringify(preview.data, null, 2).length < 20_000);
+  assert.equal(Object.keys(preview.data)[0], "next_calls");
+  assert.equal(preview.data.result.file_count, 900);
+  assert.match(preview.data.show_diff, new RegExp(`diff origin/main\\.\\.\\.${first}$`));
   const next = preview.data.next_calls[0];
   assert.equal(next.name, "yaaif_mcp");
   assert.equal(next.arguments.action, "source_push");

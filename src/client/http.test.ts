@@ -66,3 +66,42 @@ test("refused calls tell the model the next step", async t => {
   status = 409;
   await assert.rejects(call, (error: Error) => !error.message.includes("Next step"));
 });
+
+test("a tenant other than the token's home tenant is reached with a cached grant", async t => {
+  const jwt = (claims: object) => `h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.s`;
+  let issued = 0, lifetime = 3_600_000, tenant = "home";
+  const seen: (string | undefined)[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.url === "/api/users/me/active-tenant") {
+      const wanted = JSON.parse(body);
+      assert.deepEqual(wanted, { tenant_id: tenant, remember: false });
+      if (tenant === "foreign") { res.writeHead(403); res.end('{"error":"not a member"}'); return; }
+      res.end(JSON.stringify({ tenant_id: tenant, tenant_context: `grant-${tenant}-${++issued}`, expires_at: new Date(Date.now() + lifetime).toISOString() }));
+      return;
+    }
+    seen.push(req.headers["x-yaaif-tenant-context"] as string | undefined);
+    res.end("{}");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const api = new ApiClient({ apiBaseUrl: base, agentBaseUrl: base, controlPlaneBaseUrl: base } as Config,
+    { accessToken: async () => ({ token: jwt({ sub: "user", platform_tenant_id: "home" }), session: { tenant_id: tenant } }) } as AuthClient);
+  await api.apiJSON("GET", "/api/x");
+  assert.deepEqual([seen, issued], [[undefined], 0]);
+  tenant = "other";
+  await api.apiJSON("GET", "/api/x");
+  await api.controlPlaneJSON("GET", "/api/x");
+  await api.agentBytes("/file", 10).catch(() => {});
+  assert.deepEqual([seen.slice(1), issued], [["grant-other-1", "grant-other-1", "grant-other-1"], 1]);
+  tenant = "third";
+  lifetime = 30_000; // Inside the renewal window, so the next call asks again.
+  await api.apiJSON("GET", "/api/x");
+  await api.apiJSON("GET", "/api/x");
+  assert.deepEqual(seen.slice(4), ["grant-third-2", "grant-third-3"]);
+  tenant = "foreign";
+  await assert.rejects(api.apiJSON("GET", "/api/x"), /not a member/);
+  assert.equal(seen.length, 6);
+});
