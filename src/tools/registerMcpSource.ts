@@ -38,6 +38,9 @@ const changeFields = {
   revert_sha: sha.optional(),
 };
 
+const untestedBuild = "This build did not run the project's tests. Tell the developer before merging or deploying. " +
+  "To run them in every build, add a test stage to the Dockerfile and name it as test_target in yaaif-mcp-build.json.";
+
 export type SourceBuild = {
   id: string;
   runtime: string;
@@ -56,6 +59,8 @@ export type SourceBuild = {
   artifact_name: string;
   archive_format: string;
   entrypoint: string;
+  /** Whether a server build ran the project's tests: passed, none, or absent when unknown. */
+  tests?: string;
   /** Processor type of a compiled program. Absent for a source package. */
   arch?: string;
   /** Set for builds from the tenant's own machines: signed, notarized or unsigned. */
@@ -338,7 +343,8 @@ export function registerMcpSourceTools(server: McpServer, ctx: Ctx): void {
         return fail("The recorded promotion target differs from the requested release target.", receipt);
       }
       if (target && !sha.safeParse(result.commit).success) return fail("The recorded release commit is unavailable.", receipt);
-      return ok("Fetched source build status.", {...receipt, release_deployment_id: target,
+      const untested = result.tests === "none" && result.state !== "failed";
+      return ok(untested ? `Fetched source build status. ${untestedBuild}` : "Fetched source build status.", {...receipt, release_deployment_id: target,
         next_calls: target ? [releaseStatusCall(target, result.commit, scope, expected_release_name)] : [],
       });
     } catch (error) { return fail(String(error)); }

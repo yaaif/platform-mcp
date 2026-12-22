@@ -27,6 +27,8 @@ export type SourceBuild = {
     artifact_name: string;
     archive_format: string;
     entrypoint: string;
+    /** Whether a server build ran the project's tests: passed, none, or absent when unknown. */
+    tests?: string;
     /** Processor type of a compiled program. Absent for a source package. */
     arch?: string;
     /** Set for builds from the tenant's own machines: signed, notarized or unsigned. */

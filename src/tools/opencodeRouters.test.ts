@@ -424,7 +424,7 @@ test("deploy specialist carries the reviewed change and tested HTTP revision thr
     { method: "POST", path: source + "/preview", body: changeBody, result: { ...review, branch: "main", change_id: changeId, commit } },
     { method: "POST", path: source + "/push", body: { ...changeBody, ...review, expected_commit: commit, reviewed_branch: "main" }, result: { branch: "main", change_id: changeId, commit } },
     { method: "POST", path: source + "/builds", body: { run_id: runId, commit, container_port: 8080, mcp_path: "/mcp" }, result: { ...run, state: "queued" } },
-    { method: "GET", path: build + "?view=summary", result: { ...run, state: "ready" } },
+    { method: "GET", path: build + "?view=summary", result: { ...run, state: "ready", tests: "none" } },
     { method: "POST", path: build + "/release", body: { deployment_id: target, expected_commit: commit, expected_definition_revision: promotionRevision, operation_id: promotionOperation },
       result: { id: target, managed_source_commit: commit, operation_attempt: {operation_id: promotionOperation} } },
   ];
@@ -457,7 +457,9 @@ test("deploy specialist carries the reviewed change and tested HTTP revision thr
   const queued = await call<{ id: string }>("source_rebuild_test", {
     source_id: project.id, run_id: runId, commit: pushed.commit, expected_scope: fixtureSourceScope, container_port: 8080, mcp_path: "/mcp",
   });
-  const ready = await call<{ id: string; state: string; commit: string }>("source_build_status", { run_id: queued.id });
+  const status = await session.client.callTool({ name: "yaaif_mcp", arguments: { action: "source_build_status", arguments: { run_id: queued.id } } });
+  const ready = (status.structuredContent as { result: { id: string; state: string; commit: string } }).result;
+  assert.match(JSON.stringify(status.content), /did not run the project's tests/);
   assert.equal(ready.state, "ready");
   assert.equal(ready.commit, pushed.commit);
   const released = await call<{ id: string }>("source_deploy", { run_id: ready.id, deployment_id: target, expected_commit: commit, expected_definition_revision: promotionRevision,

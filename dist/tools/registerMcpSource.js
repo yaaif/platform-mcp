@@ -33,6 +33,8 @@ const changeFields = {
     }).refine((edit) => Number(edit.text !== undefined) + Number(edit.content_base64 !== undefined) + Number(edit.delete === true) === 1, "Specify exactly one of text, content_base64, or delete")).max(200).optional(),
     revert_sha: sha.optional(),
 };
+const untestedBuild = "This build did not run the project's tests. Tell the developer before merging or deploying. " +
+    "To run them in every build, add a test stage to the Dockerfile and name it as test_target in yaaif-mcp-build.json.";
 /** The platform sets the real limit (200 MB by default). This only bounds memory. */
 export const maxArchive = 512 << 20;
 const archiveTimeoutMs = 5 * 60_000;
@@ -298,7 +300,8 @@ export function registerMcpSourceTools(server, ctx) {
             }
             if (target && !sha.safeParse(result.commit).success)
                 return fail("The recorded release commit is unavailable.", receipt);
-            return ok("Fetched source build status.", { ...receipt, release_deployment_id: target,
+            const untested = result.tests === "none" && result.state !== "failed";
+            return ok(untested ? `Fetched source build status. ${untestedBuild}` : "Fetched source build status.", { ...receipt, release_deployment_id: target,
                 next_calls: target ? [releaseStatusCall(target, result.commit, scope, expected_release_name)] : [],
             });
         }

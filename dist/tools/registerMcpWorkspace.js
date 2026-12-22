@@ -144,7 +144,7 @@ export function registerMcpWorkspaceTools(server, ctx) {
             await recordPush(root, result.branch, commit).catch(() => { });
             await saveChange(root, branch, change_id).catch(() => { });
             return ok("Pushed the reviewed commits.", {
-                result: { ...result, diff: undefined }, ...receipt,
+                result: { ...result, diff: undefined, commits: undefined, files: undefined }, ...receipt,
                 ...(result.review_error && { partial_success: true, completed_steps: ["push"], failed_step: "open_review", next_calls: [check] }),
                 next_steps: [`Build and test this exact commit with source_rebuild_test${isReview ? ", passing the same change_id" : ""}.`],
             });
